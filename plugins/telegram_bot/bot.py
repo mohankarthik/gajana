@@ -48,10 +48,16 @@ _AMOUNT_RE = re.compile(r"([+-]?)(\d[\d,]*(?:\.\d+)?)")
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _STRICT_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MAX_DESCRIPTION_LEN = 120
+_VOICE_MAX_BACKDATE_DAYS = 31
 
 _VOICE_NO_ENTRY_REPLY = (
     "No cash entry found in that voice note — try e.g. 'Coffee 250' or '+2000 ATM'."
 )
+
+
+class VoiceParseError(Exception):
+    """Raised when the voice-entry LLM gateway call fails or returns unusable output."""
+
 
 _VOICE_PARSE_SYSTEM_PROMPT = """You extract personal cash ledger entries from transcribed voice notes in Indian \
 English or Tanglish (Tamil + English).
@@ -67,7 +73,7 @@ Rules:
   - "Auto ku 250 koduthen" ->
     {"is_entry": true, "description": "Auto", "amount": 250, "is_credit": false, "date": "<today>"}
   - "Paid three fifty for coffee yesterday" ->
-    {"is_entry": true, "description": "Filter coffee", "amount": 350, "is_credit": false, "date": "<yesterday>"}
+    {"is_entry": true, "description": "Coffee", "amount": 350, "is_credit": false, "date": "<yesterday>"}
   - "Withdrew 5000 from ATM" ->
     {"is_entry": true, "description": "ATM withdrawal", "amount": 5000, "is_credit": true, "date": "<today>"}
   - "Got 1000 refund for shoes" ->
@@ -76,11 +82,12 @@ Rules:
     {"is_entry": true, "description": "Groceries", "amount": 400, "is_credit": false, "date": "<today-2>"}
 - Set "is_credit": true ONLY for cash-in / ATM withdrawals / received cash / cash deposit / refund;
   set "is_credit": false for all spending or payments.
-- Resolve relative dates ("today", "yesterday", "day before yesterday", weekday names) against the provided
-  Today's date (YYYY-MM-DD). If no date is mentioned, use Today's date or null.
+- Resolve relative dates ("today", "yesterday", "day before yesterday", Tanglish "innaiku", "nethu",
+  "munthanaal", weekday names) against the provided Today's date (YYYY-MM-DD). If no date is mentioned,
+  use Today's date or null.
 - Set "is_entry": false (with "amount": null) for non-financial chatter, greetings, or ambiguous speech
   without a clear monetary amount.
-- Produce a clean, short merchant/item description (e.g. "Filter coffee", "Auto", "ATM withdrawal")."""
+- Produce a clean, short merchant/item description (e.g. "Coffee", "Auto", "ATM withdrawal")."""
 
 
 class ParsedEntry:
@@ -158,8 +165,11 @@ def _validate_voice_entry_payload(
     raw_amount = obj.get("amount")
     if isinstance(raw_amount, bool) or not isinstance(raw_amount, (int, float)):
         return None
-    amount = float(raw_amount)
-    if not math.isfinite(amount) or amount <= 0:
+    try:
+        amount = float(raw_amount)
+    except OverflowError:
+        return None
+    if not math.isfinite(amount) or round(amount, 2) <= 0:
         return None
 
     if "is_credit" not in obj:
@@ -169,6 +179,7 @@ def _validate_voice_entry_payload(
     else:
         return None
 
+    min_date = ref_today - datetime.timedelta(days=_VOICE_MAX_BACKDATE_DAYS)
     entry_date = ref_today
     raw_date = obj.get("date")
     if isinstance(raw_date, str) and _STRICT_ISO_DATE_RE.fullmatch(raw_date.strip()):
@@ -176,13 +187,15 @@ def _validate_voice_entry_payload(
             parsed_date = datetime.date.fromisoformat(raw_date.strip())
         except ValueError:
             parsed_date = None
-        if parsed_date is not None and parsed_date <= ref_today:
+        if parsed_date is not None and min_date <= parsed_date <= ref_today:
             entry_date = parsed_date
 
     raw_desc = obj.get("description")
     description = (
         re.sub(r"\s+", " ", raw_desc).strip() if isinstance(raw_desc, str) else ""
     )
+    # Strip leading Google Sheets formula metacharacters (USER_ENTERED append).
+    description = re.sub(r"^[\s=+\-@'\t\r\n]+", "", description).strip()
     if len(description) > _MAX_DESCRIPTION_LEN:
         description = description[:_MAX_DESCRIPTION_LEN].rstrip()
     if not description:
@@ -200,8 +213,7 @@ def parse_voice_entry(
     """Parse a spoken Indian English / Tanglish voice transcript into a cash entry.
 
     Uses the host LLM gateway (`LLMClient`) with untrusted-data framing around
-    ``text`` and falls back to regex ``parse_entry(text)`` if the gateway or
-    response fails.
+    ``text``. Raises ``VoiceParseError`` if the gateway call fails.
     """
     cleaned = text.strip()
     if not cleaned:
@@ -210,7 +222,10 @@ def parse_voice_entry(
     ref_today = today if today is not None else datetime.date.today()
     client = llm_client if llm_client is not None else LLMClient(caller="gajana")
     safe_text = re.sub(
-        r"</?untrusted_artifact_payload>", "", cleaned, flags=re.IGNORECASE
+        r"<\s*(/?)\s*untrusted_artifact_payload",
+        r"<\\\1untrusted_artifact_payload",
+        cleaned,
+        flags=re.IGNORECASE,
     )
     user_prompt = (
         f"Today's date: {ref_today.isoformat()} ({ref_today.strftime('%A')})\n\n"
@@ -230,11 +245,10 @@ def parse_voice_entry(
             title="gajana_voice_entry",
         )
     except (LLMGatewayError, OSError, ValueError) as e:
-        logger.warning(
-            f"Voice entry LLM parse failed ({type(e).__name__}: {e}); "
-            "falling back to regex parse_entry."
-        )
-        return parse_entry(cleaned)
+        logger.warning(f"Voice entry LLM parse failed ({type(e).__name__}: {e})")
+        raise VoiceParseError(
+            f"Voice entry LLM parse failed ({type(e).__name__}: {e})"
+        ) from e
 
     return _validate_voice_entry_payload(obj, ref_today)
 
@@ -552,8 +566,15 @@ class TelegramCashBot:
             "row": row,
             "summary": summary,
         }
+        date_suffix = (
+            f" ({entry.entry_date.isoformat()})"
+            if entry.entry_date != datetime.date.today()
+            else ""
+        )
         by = f" · {sender_label}" if sender_label else ""
-        self.send_message(f"✓ {summary} → {category} (cash){by}. /undo to remove.")
+        self.send_message(
+            f"✓ {summary} → {category} (cash){date_suffix}{by}. /undo to remove."
+        )
         return True
 
     def _handle_entry(
@@ -571,6 +592,20 @@ class TelegramCashBot:
     @staticmethod
     def _is_voice_event(event: dict[str, Any], payload: dict[str, Any]) -> bool:
         return event.get("source") == "voice" or payload.get("source") == "voice"
+
+    @staticmethod
+    def _extract_text(event: dict[str, Any], payload: dict[str, Any]) -> str:
+        for cand in (
+            event.get("text"),
+            payload.get("text"),
+            event.get("voice_transcript"),
+            payload.get("voice_transcript"),
+        ):
+            if cand is not None:
+                stripped = str(cand).strip()
+                if stripped:
+                    return stripped
+        return ""
 
     @staticmethod
     def _extract_sender_id(
@@ -619,12 +654,7 @@ class TelegramCashBot:
         if not self._is_sender_allowed(sender_id):
             logger.warning(f"Ignoring event from unauthorized sender_id={sender_id!r}")
             return False
-        text = str(
-            event.get("text")
-            or payload.get("text")
-            or payload.get("voice_transcript")
-            or ""
-        ).strip()
+        text = self._extract_text(event, payload)
         if not text:
             return False
         sender_label = self._resolve_sender_label(event, payload, sender_id=sender_id)
@@ -650,7 +680,15 @@ class TelegramCashBot:
             return False  # unknown command -> ignore
         else:
             if is_voice:
-                entry = parse_voice_entry(text, llm_client=self._get_llm_client())
+                try:
+                    entry = parse_voice_entry(text, llm_client=self._get_llm_client())
+                except VoiceParseError as e:
+                    logger.warning(f"Voice parse unavailable: {e}")
+                    self._record_backend_error(
+                        "Could not parse that voice note right now; "
+                        "please try again or type it."
+                    )
+                    return False
                 if entry is None:
                     self.send_message(_VOICE_NO_ENTRY_REPLY)
                     return False
