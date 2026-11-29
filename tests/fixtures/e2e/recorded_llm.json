@@ -1,9 +1,41 @@
 {
-  "prompt_schema_sha256": "c56cfe9b9a422f94f6fe69002b8d9ded05b5045f38516b6d019234b5cb3acf48",
+  "prompt_schema_sha256": "4063f5b5f5eb9cce71b2b5f5e4b37f295057f43a312e346c8f3fe2c503687a78",
   "recorded_models": {
     "categorizer": "sonnet",
-    "pdf": "gemini-4-hydrogen-high"
+    "pdf": "gemini-4-hydrogen-high",
+    "voice": "gemini-4-hydrogen-high"
   },
   "pdf_extraction_text": "```json\n{\n  \"transactions\": [\n    {\n      \"date\": \"2026-05-02\",\n      \"description\": \"uber ride\",\n      \"debit\": \"200.00\",\n      \"credit\": \"\",\n      \"cardholder\": \"\"\n    },\n    {\n      \"date\": \"2026-05-03\",\n      \"description\": \"salary\",\n      \"debit\": \"\",\n      \"credit\": \"50000.00\",\n      \"cardholder\": \"\"\n    }\n  ],\n  \"summary\": {\n    \"total_debit\": \"\",\n    \"total_credit\": \"\",\n    \"opening_balance\": \"\",\n    \"closing_balance\": \"\"\n  }\n}\n```\n",
-  "categorizer_text": "[{\"i\": 0, \"category\": \"Dining & Food\"}, {\"i\": 1, \"category\": \"Groceries\"}]"
+  "categorizer_text": "[{\"i\": 0, \"category\": \"Dining & Food\"}, {\"i\": 1, \"category\": \"Groceries\"}]",
+  "voice_reference_date": "2026-11-29",
+  "voice_entries": {
+    "Paid three fifty for coffee yesterday": {
+      "is_entry": true,
+      "description": "Coffee",
+      "amount": 350,
+      "is_credit": false,
+      "date": "2026-11-28"
+    },
+    "Auto ku 250 koduthen": {
+      "is_entry": true,
+      "description": "Auto",
+      "amount": 250,
+      "is_credit": false,
+      "date": "2026-11-29"
+    },
+    "Withdrew 5000 from ATM": {
+      "is_entry": true,
+      "description": "ATM withdrawal",
+      "amount": 5000,
+      "is_credit": true,
+      "date": "2026-11-29"
+    },
+    "Hey don't forget to pick up the keys later": {
+      "is_entry": false,
+      "description": "",
+      "amount": null,
+      "is_credit": false,
+      "date": null
+    }
+  }
 }

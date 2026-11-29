@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Callable, List
+from unittest import mock
 
 # Ensure standalone runs (e.g. `python -m tests.test_e2e --record-llm`) use
 # the committed test settings before importing any `src.*` module.
@@ -26,6 +30,7 @@ os.environ.setdefault(
 from src.constants import (  # noqa: E402
     BANK_TRANSACTIONS_SHEET_NAME,
     CC_TRANSACTIONS_SHEET_NAME,
+    TRANSACTIONS_SHEET_ID,
 )
 
 LIVE_GATEWAY_SOCKET = "/root/.local/state/agentic/gateway/llm.sock"
@@ -33,10 +38,16 @@ RECORDED_FIXTURE_PATH = os.path.join(
     os.path.dirname(__file__), "fixtures", "e2e", "recorded_llm.json"
 )
 _RECORD_PROXY_ENV = "GAJANA_E2E_RECORD_SOCKET"
+_VOICE_PAYLOAD_RE = re.compile(
+    r"<untrusted_artifact_payload>\n(.*?)\n</untrusted_artifact_payload>",
+    re.DOTALL,
+)
+_VOICE_TODAY_RE = re.compile(r"^Today's date:\s*(\d{4}-\d{2}-\d{2})\b")
 
 
 def prompt_schema_sha256() -> str:
-    """Compute SHA-256 over the PDF extraction and categorizer system prompts."""
+    """Compute SHA-256 over the PDF extraction, categorizer, and voice system prompts."""
+    from plugins.telegram_bot.bot import _VOICE_PARSE_SYSTEM_PROMPT
     from src.llm_categorizer import LLMCategorizer
     from src.pdf_parser import _EXTRACTION_PROMPT
 
@@ -44,8 +55,20 @@ def prompt_schema_sha256() -> str:
     cat_prompt = cat_instance._build_system_prompt(
         ["Groceries", "Dining", "Shopping", "Utilities"], {}
     )
-    combined = f"{_EXTRACTION_PROMPT}\n---\n{cat_prompt}"
+    combined = (
+        f"{_EXTRACTION_PROMPT}\n---\n{cat_prompt}\n---\n{_VOICE_PARSE_SYSTEM_PROMPT}"
+    )
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+
+
+def _extract_voice_transcript_from_prompt(prompt: str) -> str:
+    m = _VOICE_PAYLOAD_RE.search(prompt)
+    return m.group(1) if m else ""
+
+
+def _extract_voice_today_from_prompt(prompt: str) -> str:
+    m = _VOICE_TODAY_RE.search(prompt)
+    return m.group(1) if m else ""
 
 
 def _strip_json_fences(text: str) -> str:
@@ -138,6 +161,7 @@ def _build_replay_handler(
     pdf_text = str(recorded["pdf_extraction_text"])
     pdf_data = json.loads(_strip_json_fences(pdf_text))
     categorizer_text = str(recorded["categorizer_text"])
+    voice_entries: dict[str, Any] = dict(recorded.get("voice_entries") or {})
     models = recorded.get("recorded_models", {})
 
     def handler(req: dict[str, Any]) -> dict[str, Any]:
@@ -146,6 +170,23 @@ def _build_replay_handler(
             return {"ok": True, "service": "llm_gateway", "op": "ping"}
         if op == "complete":
             title = req.get("title", "")
+            if title == "gajana_voice_entry":
+                transcript = _extract_voice_transcript_from_prompt(
+                    str(req.get("prompt") or "")
+                )
+                if transcript not in voice_entries:
+                    return {
+                        "ok": False,
+                        "error_code": "not_recorded",
+                        "error": f"No recorded voice response for {transcript!r}",
+                    }
+                data = voice_entries[transcript]
+                return {
+                    "ok": True,
+                    "data": data,
+                    "text": json.dumps(data, ensure_ascii=False),
+                    "meta": {"model": models.get("voice", "")},
+                }
             is_pdf = (
                 title in ("gajana_pdf", "gajana_pdf_text")
                 or bool(req.get("attachments"))
@@ -164,6 +205,101 @@ def _build_replay_handler(
                 "meta": {"model": models.get("categorizer", ""), "family": "claude"},
             }
         return {"ok": False, "error_code": "bad_request", "error": f"unknown op {op!r}"}
+
+    return handler
+
+
+class _FakeSheetsExec:
+    def __init__(self, result: dict[str, Any]) -> None:
+        self._result = result
+
+    def execute(self) -> dict[str, Any]:
+        return self._result
+
+
+class _FakeCashSheets:
+    def __init__(self, cash_sheet_name: str) -> None:
+        self.cash_sheet_name = cash_sheet_name
+        self.appended: list[list[Any]] = []
+        self.append_calls: list[dict[str, Any]] = []
+        self.next_row = 100
+
+    def spreadsheets(self) -> "_FakeCashSheets":
+        return self
+
+    def values(self) -> "_FakeCashSheets":
+        return self
+
+    def append(
+        self,
+        spreadsheetId: str | None = None,
+        range: str | None = None,
+        valueInputOption: str | None = None,
+        insertDataOption: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> _FakeSheetsExec:
+        self.append_calls.append(
+            {
+                "spreadsheetId": spreadsheetId,
+                "range": range,
+                "valueInputOption": valueInputOption,
+                "insertDataOption": insertDataOption,
+            }
+        )
+        rows = (body or {}).get("values") or []
+        self.appended.extend(rows)
+        rng = f"'{self.cash_sheet_name}'!B{self.next_row}:G{self.next_row}"
+        self.next_row += len(rows)
+        return _FakeSheetsExec({"updates": {"updatedRange": rng}})
+
+
+class _FakeCashDataSource:
+    def __init__(self, cash_sheet_name: str, cash_history: list[list[Any]]) -> None:
+        self.cash_sheet_name = cash_sheet_name
+        self._cash_history = cash_history
+        self.sheets_service = _FakeCashSheets(cash_sheet_name)
+
+    def get_sheet_data(
+        self, sheet_id: str, sheet_name: str, rng: str
+    ) -> list[list[Any]]:
+        if sheet_id != TRANSACTIONS_SHEET_ID or sheet_name != self.cash_sheet_name:
+            raise AssertionError(
+                f"Unexpected get_sheet_data({sheet_id!r}, {sheet_name!r}, {rng!r})"
+            )
+        return list(self._cash_history)
+
+
+def _build_chat_handler(
+    events: list[dict[str, Any]],
+    registered: list[tuple[str, str | None]],
+    sent: list[dict[str, Any]],
+    acked: list[tuple[str, int]],
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def handler(req: dict[str, Any]) -> dict[str, Any]:
+        op = req.get("op")
+        if op == "register_channel":
+            channel = str(req.get("channel") or "")
+            transport = req.get("transport")
+            registered.append((channel, transport))
+            return {"ok": True, "channel": channel, "transport": transport}
+        if op == "pull_events":
+            after_seq = int(req.get("after_seq", 0))
+            limit = int(req.get("limit", 50))
+            matched = [e for e in events if int(e["seq"]) > after_seq][:limit]
+            return {"ok": True, "events": matched}
+        if op == "ack_event":
+            acked.append((str(req.get("channel") or ""), int(req["seq"])))
+            return {"ok": True}
+        if op == "send_message":
+            sent.append(
+                {
+                    "channel": str(req.get("channel") or ""),
+                    "text": str(req.get("text") or ""),
+                    "reply_to": req.get("reply_to"),
+                }
+            )
+            return {"ok": True}
+        return {"ok": False, "error_type": "protocol", "error": f"unknown op {op!r}"}
 
     return handler
 
@@ -396,9 +532,197 @@ class TestGajanaE2E(unittest.TestCase):
         if srv is not None:
             self.assertEqual(len(srv.requests), req_count_before_second)
 
+    def test_e2e_voice_cash_flow(self):
+        """
+        Runs the E2E test for voice cash-entry processing via chat.sock + llm.sock.
+        """
+        from plugins.telegram_bot import bot as bot_mod
+        from src.chat_client import ChatSocketClient
+        from src.llm_client import LLMClient
+
+        saved_chat_env = {
+            k: os.environ.get(k) for k in ("AGENTIC_CHAT_SOCKET", "CHAT_BRIDGE_SOCKET")
+        }
+
+        def _restore_chat_env() -> None:
+            for k, v in saved_chat_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(_restore_chat_env)
+
+        srv, _env = self._setup_llm_mode(default_caller="e2e-test")
+
+        if self._is_live_mode() or self._is_record_mode():
+            ref_today = datetime.date.today()
+        else:
+            recorded = self._load_recorded_fixture()
+            ref_date_str = recorded.get("voice_reference_date")
+            self.assertTrue(
+                isinstance(ref_date_str, str) and bool(ref_date_str),
+                "recorded_llm.json missing voice_reference_date",
+            )
+            ref_today = datetime.date.fromisoformat(str(ref_date_str))
+
+            class _FixedDate(datetime.date):
+                @classmethod
+                def today(cls) -> "_FixedDate":
+                    return cls(ref_today.year, ref_today.month, ref_today.day)
+
+            fake_dt = types.SimpleNamespace(
+                date=_FixedDate,
+                timedelta=datetime.timedelta,
+                datetime=datetime.datetime,
+                timezone=datetime.timezone,
+            )
+            patcher = mock.patch.object(bot_mod, "datetime", fake_dt)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        today_str = ref_today.isoformat()
+        yesterday_str = (ref_today - datetime.timedelta(days=1)).isoformat()
+
+        events: list[dict[str, Any]] = [
+            {
+                "seq": 1,
+                "event_type": "message",
+                "payload": {
+                    "sender_id": "111",
+                    "text": "Paid three fifty for coffee yesterday",
+                    "source": "voice",
+                    "voice_transcript": "Paid three fifty for coffee yesterday",
+                },
+            },
+            {
+                "seq": 2,
+                "event_type": "message",
+                "payload": {
+                    "sender_id": "222",
+                    "text": "   ",
+                    "source": "voice",
+                    "voice_transcript": "Auto ku 250 koduthen",
+                },
+            },
+            {
+                "seq": 3,
+                "event_type": "message",
+                "source": "voice",
+                "sender_id": "111",
+                "voice_transcript": "Withdrew 5000 from ATM",
+            },
+            {
+                "seq": 4,
+                "event_type": "message",
+                "payload": {
+                    "sender_id": "111",
+                    "text": "Hey don't forget to pick up the keys later",
+                    "source": "voice",
+                    "voice_transcript": "Hey don't forget to pick up the keys later",
+                },
+            },
+        ]
+        registered: list[tuple[str, str | None]] = []
+        sent: list[dict[str, Any]] = []
+        acked: list[tuple[str, int]] = []
+
+        chat_sock = Path(self.working_dir) / "chat.sock"
+        chat_srv = _UnixGatewayServer(
+            chat_sock, _build_chat_handler(events, registered, sent, acked)
+        )
+        self.addCleanup(chat_srv.close)
+        os.environ["AGENTIC_CHAT_SOCKET"] = str(chat_sock)
+        os.environ["CHAT_BRIDGE_SOCKET"] = str(chat_sock)
+
+        cash_history = [
+            ["2026-05-01", "Coffee", "200.00", "", "Dining", ""],
+            ["2026-05-02", "Coffee shop", "180.00", "", "Dining", ""],
+            ["2026-05-03", "Auto", "80.00", "", "Transport", ""],
+            ["2026-05-04", "Auto ride", "120.00", "", "Transport", ""],
+            ["2026-05-05", "Auto rickshaw", "150.00", "", "Transport", ""],
+            ["2026-05-06", "ATM withdrawal", "", "3000.00", "Transfer", ""],
+            ["2026-05-07", "ATM", "", "2000.00", "Transfer", ""],
+        ]
+        ds = _FakeCashDataSource(bot_mod.CASH_SHEET_NAME, cash_history)
+        state_path = os.path.join(self.working_dir, "telegram_state.json")
+        bot = bot_mod.TelegramCashBot(
+            ds,
+            {
+                "enabled": True,
+                "transport": "telegram",
+                "allowed_users": {"111": "Karti", "222": "Mini"},
+            },
+            state_path,
+            chat_client=ChatSocketClient(),
+            addon_cards={},
+            llm_client=LLMClient(),
+        )
+
+        recorded_count = bot.run_once()
+        self.assertEqual(recorded_count, 3)
+
+        self.assertEqual(registered, [("finance", "telegram")])
+        self.assertEqual(
+            acked,
+            [("finance", 1), ("finance", 2), ("finance", 3), ("finance", 4)],
+        )
+
+        rows = ds.sheets_service.appended
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            desc = str(row[1])
+            self.assertTrue(desc)
+            self.assertFalse(desc.startswith(("=", "+", "-", "@", "'")))
+        for call in ds.sheets_service.append_calls:
+            self.assertEqual(call["valueInputOption"], "USER_ENTERED")
+            self.assertEqual(call["range"], f"'{bot_mod.CASH_SHEET_NAME}'!B:G")
+
+        self.assertEqual(len(sent), 4)
+
+        # 1. Spoken English debit yesterday -> Debit 350, Dining, date in reply
+        self.assertEqual(rows[0][0], yesterday_str)
+        self.assertEqual(rows[0][2], 350.0)
+        self.assertEqual(rows[0][3], "")
+        self.assertEqual(rows[0][4], "Dining")
+        self.assertEqual(rows[0][5], "Karti")
+        self.assertIn(f"({yesterday_str})", sent[0]["text"])
+        self.assertIn("₹350", sent[0]["text"])
+
+        # 2. Spoken Tanglish debit today -> Debit 250, Transport, no date suffix
+        self.assertEqual(rows[1][0], today_str)
+        self.assertEqual(rows[1][2], 250.0)
+        self.assertEqual(rows[1][3], "")
+        self.assertEqual(rows[1][4], "Transport")
+        self.assertEqual(rows[1][5], "Mini")
+        self.assertIn("₹250", sent[1]["text"])
+        self.assertNotIn(f"({today_str})", sent[1]["text"])
+
+        # 3. Spoken ATM credit -> Credit 5000, Transfer, +₹5000 in reply
+        self.assertEqual(rows[2][0], today_str)
+        self.assertEqual(rows[2][2], "")
+        self.assertEqual(rows[2][3], 5000.0)
+        self.assertEqual(rows[2][4], "Transfer")
+        self.assertEqual(rows[2][5], "Karti")
+        self.assertIn("+₹5000", sent[2]["text"])
+
+        # 4. Non-financial chatter -> no row appended, replies with hint
+        self.assertEqual(sent[3]["text"], bot_mod._VOICE_NO_ENTRY_REPLY)
+
+        with open(state_path, "r", encoding="utf-8") as f:
+            saved_state = json.load(f)
+        self.assertEqual(saved_state.get("last_seq"), 4)
+
+        if srv is not None:
+            complete_reqs = [r for r in srv.requests if r.get("op") == "complete"]
+            self.assertEqual(len(complete_reqs), 4)
+            for req in complete_reqs:
+                self.assertEqual(req.get("title"), "gajana_voice_entry")
+                self.assertEqual(req.get("caller"), "e2e-test")
+
 
 def _record_llm_fixtures() -> int:
-    """Run live PDF and categorizer flows against host llm.sock and save recorded_llm.json."""
+    """Run live PDF, categorizer, and voice flows against host llm.sock and save recorded_llm.json."""
     target_sock = Path(os.environ.get("AGENTIC_LLM_SOCKET") or LIVE_GATEWAY_SOCKET)
     if not target_sock.exists():
         print(
@@ -411,6 +735,8 @@ def _record_llm_fixtures() -> int:
         "recorded_models": {},
         "pdf_extraction_text": None,
         "categorizer_text": None,
+        "voice_reference_date": None,
+        "voice_entries": {},
     }
 
     def proxy_handler(req: dict[str, Any]) -> dict[str, Any]:
@@ -418,7 +744,16 @@ def _record_llm_fixtures() -> int:
         if req.get("op") == "complete" and resp.get("ok"):
             title = req.get("title", "")
             meta = resp.get("meta") or {}
-            if title in ("gajana_pdf", "gajana_pdf_text") or req.get("attachments"):
+            if title == "gajana_voice_entry":
+                captured["recorded_models"]["voice"] = str(meta.get("model") or "")
+                prompt = str(req.get("prompt") or "")
+                ref_date = _extract_voice_today_from_prompt(prompt)
+                if ref_date and not captured["voice_reference_date"]:
+                    captured["voice_reference_date"] = ref_date
+                transcript = _extract_voice_transcript_from_prompt(prompt)
+                if transcript and "data" in resp:
+                    captured["voice_entries"][transcript] = resp["data"]
+            elif title in ("gajana_pdf", "gajana_pdf_text") or req.get("attachments"):
                 captured["recorded_models"]["pdf"] = str(meta.get("model") or "")
                 captured["pdf_extraction_text"] = (
                     resp.get("text")
@@ -449,7 +784,13 @@ def _record_llm_fixtures() -> int:
         srv.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    if not captured["pdf_extraction_text"] or not captured["categorizer_text"]:
+    if (
+        not captured["pdf_extraction_text"]
+        or not captured["categorizer_text"]
+        or not captured["voice_reference_date"]
+        or len(captured["voice_entries"]) < 4
+        or not captured["recorded_models"].get("voice")
+    ):
         print(
             f"ERROR: incomplete capture during --record-llm: {captured}",
             file=sys.stderr,
@@ -461,6 +802,8 @@ def _record_llm_fixtures() -> int:
         "recorded_models": captured["recorded_models"],
         "pdf_extraction_text": captured["pdf_extraction_text"],
         "categorizer_text": captured["categorizer_text"],
+        "voice_reference_date": captured["voice_reference_date"],
+        "voice_entries": captured["voice_entries"],
     }
     os.makedirs(os.path.dirname(RECORDED_FIXTURE_PATH), exist_ok=True)
     with open(RECORDED_FIXTURE_PATH, "w", encoding="utf-8") as f:
