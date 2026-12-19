@@ -2,6 +2,7 @@ import os
 import os.path
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 import base64
 import io
@@ -21,6 +22,46 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 # Processed emails are tagged with this label (instead of being trashed) so the
 # source email is preserved for recovery and excluded from future fetches.
 PROCESSED_LABEL = "GajanaProcessed"
+
+# Matches e.g. "for the period November 13, 2026 to December 12, 2026" in
+# ICICI CC statement subjects so manually forwarded or delayed statements still
+# get the exact statement cycle's YYYY-MM prefix instead of the forward date.
+_SUBJECT_PERIOD_RE = re.compile(
+    r"for the period\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})\s+to\s+"
+    r"([A-Za-z]+\s+\d{1,2},\s+\d{4})",
+    re.IGNORECASE,
+)
+
+
+def _statement_month_from_message(msg: dict) -> str:
+    """Derive the ``YYYY-MM`` statement month from an email's subject period
+    when present, falling back to the email's internal arrival date."""
+    headers = msg.get("payload", {}).get("headers", [])
+    subject = ""
+    for hdr in headers:
+        if str(hdr.get("name", "")).lower() == "subject":
+            subject = str(hdr.get("value", ""))
+            break
+
+    match = _SUBJECT_PERIOD_RE.search(subject)
+    if match:
+        start_str = " ".join(match.group(1).split())
+        for fmt in ("%B %d, %Y", "%b %d, %Y"):
+            try:
+                return datetime.strptime(start_str, fmt).strftime("%Y-%m")
+            except ValueError:
+                continue
+
+    internal_date = int(msg["internalDate"]) / 1000.0
+    msg_date = datetime.fromtimestamp(internal_date)
+
+    # Bank statements usually arrive early in the following month.
+    # If received before the 15th, assign it to the previous month.
+    if msg_date.day < 15:
+        # Subtract enough days to safely land in the previous month
+        statement_date = msg_date - timedelta(days=20)
+        return statement_date.strftime("%Y-%m")
+    return msg_date.strftime("%Y-%m")
 
 
 class GmailFetcher:
@@ -182,19 +223,7 @@ class GmailFetcher:
                         .execute()
                     )
 
-                    # Get internal date
-                    internal_date = int(msg["internalDate"]) / 1000.0
-                    msg_date = datetime.fromtimestamp(internal_date)
-
-                    # Bank statements usually arrive early in the following month.
-                    # If received before the 15th, assign it to the previous month.
-                    if msg_date.day < 15:
-                        # Subtract enough days to safely land in the previous month
-                        statement_date = msg_date - timedelta(days=20)
-                        date_str = statement_date.strftime("%Y-%m")
-                    else:
-                        date_str = msg_date.strftime("%Y-%m")
-
+                    date_str = _statement_month_from_message(msg)
                     file_name = f"{prefix}-{date_str}.pdf"
 
                     # Check if file already exists in Drive. If so, append _copyX so we NEVER lose data.

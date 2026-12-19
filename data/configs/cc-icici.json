@@ -1,0 +1,26 @@
+{
+    "header_patterns": [
+        [
+            "Date",
+            "SerNo.",
+            "Transaction Details",
+            "Reward Points",
+            "Intl.# amount",
+            "Amount"
+        ]
+    ],
+    "column_map": {
+        "Date": "date",
+        "Transaction Details": "description",
+        "Amount": "amount"
+    },
+    "date_formats": [
+        "%d/%m/%Y",
+        "%B %d, %Y",
+        "%b %d, %Y"
+    ],
+    "statement_period_patterns": [
+        "statement period\\s*:\\s*(?P<start>[a-z]+ \\d{1,2}, \\d{4})\\s+to\\s+(?P<end>[a-z]+ \\d{1,2}, \\d{4})"
+    ],
+    "statement_cycle_end_day": 12
+}

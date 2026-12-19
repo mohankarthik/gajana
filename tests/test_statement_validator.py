@@ -328,3 +328,60 @@ def test_count_heuristic_is_one_sided():
         many[:5], text_long, {"date_formats": ["%d/%m/%Y"]}, END, TODAY
     )
     assert any("count_mismatch" in f for f in res.statement_flags)
+
+
+def test_cc_icici_parsing_config_validates_amazon_pay_statement():
+    """Verify data/configs/cc-icici.json loads, extracts the statement period
+    upper bound, applies statement_cycle_end_day=12, and validates rows."""
+    from src.constants import PARSING_CONFIG
+    from src.transaction_processor import TransactionProcessor
+
+    assert "cc-icici" in PARSING_CONFIG
+    cfg = PARSING_CONFIG["cc-icici"]
+    assert cfg["statement_cycle_end_day"] == 12
+    assert TransactionProcessor._apply_cycle_end(
+        datetime.datetime(2026, 11, 30), cfg
+    ) == datetime.datetime(2026, 12, 12)
+
+    text = (
+        "Statement period : November 13, 2026 to December 12, 2026\n"
+        "20/11/2026 14613628421 AMAZON PAY IN E COMMERC BANGALORE IN 180 3,619.05\n"
+        "26/11/2026 14647498665 BBPS Payment received 0 35,054.69 CR\n"
+        "08/12/2026 14730281266 AMAZON PAY IN GROCERY BANGALORE IN 58 1,174.00\n"
+    )
+    txns = [
+        {
+            "date": "20/11/2026",
+            "description": "AMAZON PAY IN E COMMERC BANGALORE IN",
+            "debit": "3619.05",
+            "credit": "",
+        },
+        {
+            "date": "26/11/2026",
+            "description": "BBPS Payment received",
+            "debit": "",
+            "credit": "35054.69",
+        },
+        {
+            "date": "08/12/2026",
+            "description": "AMAZON PAY IN GROCERY BANGALORE IN",
+            "debit": "1174.00",
+            "credit": "",
+        },
+    ]
+    res = validate_statement(
+        txns,
+        text,
+        cfg,
+        stmt_end_date=datetime.datetime(2026, 12, 12),
+        today=datetime.datetime(2026, 12, 19),
+        summary={
+            "total_debit": "4793.05",
+            "total_credit": "35054.69",
+            "opening_balance": "35054.69",
+            "closing_balance": "4793.05",
+        },
+    )
+    assert len(res.passed) == 3
+    assert res.flagged == []
+    assert res.statement_flags == []
