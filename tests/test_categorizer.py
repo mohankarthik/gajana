@@ -334,19 +334,36 @@ def test_atm_withdrawal_beats_merchant_name_in_the_atm_location():
 def test_icici_card_bill_is_booked_as_transfer():
     """The Amazon Pay ICICI card now has an automated statement feed (Jul 2026+),
     so its HDFC standing-instruction bill payment is a credit card transfer
-    (not spend, which would double-count itemized CC rows).
+    (not spend, which would double-count itemized CC rows) — and must beat
+    Layer-1 exact history built from older pre-Jul-2026 Expense:Household rows.
 
     The pattern stays tight: 'ICICI Bank' appears in hundreds of unrelated
     UPI descriptions, so it keys on the standing-instruction reference instead.
     """
     from src.categorizer import Categorizer
 
-    categorizer = Categorizer()
+    categorizer = Categorizer(matchers_file="data/matchers.example.json")
+    # Build Layer-1 history populated with older Expense:Household SI rows that
+    # normalize to the exact same key as new ICICI SI bill payments.
+    history = [
+        {
+            "description": f"SI HGALP07382100359684{i} ICICI C-27/0{i}/26Value Dt 27/0{i}/2026",
+            "amount": -5000.0,
+            "category": "Expense:Household",
+            "account": "bank-hdfc-karti",
+        }
+        for i in range(1, 7)
+    ]
+    categorizer.build_index(history, enable_llm=False)
+
     bill = {
-        "description": "SI HGALP073821003596845 ICICI C-27/07/26Value Dt 27/07/2026",
+        "description": "SI HGALP073821003596845 ICICI C-27/12/26Value Dt 27/12/2026",
+        "amount": -26221.14,
         "account": "bank-hdfc-karti",
     }
-    assert categorizer._match_rules(bill, is_debit=True) == "Transfer:Credit Card"
+    categorizer.categorize([bill])
+    assert bill["category"] == "Transfer:Credit Card"
+
     # ...and must not swallow ordinary payments routed through ICICI.
     for other in (
         "UPI/P2M/657863952538/SWIGGY /UPI/ICICI Bank",

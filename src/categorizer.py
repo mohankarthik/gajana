@@ -153,12 +153,16 @@ class Categorizer:
             f"LLM={'on' if self.llm else 'off'}."
         )
 
-    def _match_rules(self, txn: dict[Hashable, Any], is_debit: bool) -> Optional[str]:
+    def _match_rules(
+        self, txn: dict[Hashable, Any], is_debit: bool, *, override_only: bool = False
+    ) -> Optional[str]:
         """Return the category from the first matching rule, or None."""
         txn_description = str(txn.get("description", "")).lower()
         txn_account = str(txn.get("account", "")).lower()
 
         for matcher in self.matchers:
+            if override_only and not matcher.get("override_history", False):
+                continue
             if (
                 "debit" in matcher
                 and isinstance(matcher["debit"], bool)
@@ -290,6 +294,16 @@ class Categorizer:
                     addon_handled = True
 
             if addon_handled:
+                continue
+
+            # Override rules explicitly marked ``override_history`` take
+            # precedence over Layer 1 exact history (e.g. a card bill payment
+            # that switched from spend to Transfer:Credit Card once its
+            # statement feed started, while older history stays as spend).
+            override_cat = self._match_rules(txn, is_debit, override_only=True)
+            if override_cat is not None:
+                txn["category"] = override_cat
+                sources["rule"] = sources.get("rule", 0) + 1
                 continue
 
             # Layer 1+3: lookup (exact + consensus fuzzy) computed together.

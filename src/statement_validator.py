@@ -96,19 +96,26 @@ def _amount_num(raw: Any) -> Optional[float]:
     return float(m.group()) if m else None
 
 
+def _has_dr_suffix(raw: Any) -> bool:
+    return bool(
+        raw is not None
+        and re.search(r"(?<![a-z])dr\.?$", str(raw).strip(), re.IGNORECASE)
+    )
+
+
 def _balance_num(raw: Any) -> Optional[float]:
     """Parse a printed opening/closing balance, treating trailing 'CR'/'Cr'
     as negative.
 
     Credit card statements print overpaid (credit) balances with a 'CR' suffix
-    (e.g. '8,012.70 CR') while positive balances due are unsigned. Negating
-    'CR' balances keeps ``|closing - opening|`` exact across zero-crossings
-    and stays invariant when both bank balances carry 'Cr'.
+    (e.g. '8,012.70 CR' or '8,012.70CR') while positive balances due are
+    unsigned. Negating 'CR' balances keeps ``|closing - opening|`` exact across
+    zero-crossings and stays invariant when both bank balances carry 'Cr'.
     """
     num = _amount_num(raw)
     if num is None:
         return None
-    if num > 0 and re.search(r"\bcr\.?$", str(raw).strip(), re.IGNORECASE):
+    if num > 0 and re.search(r"(?<![a-z])cr\.?$", str(raw).strip(), re.IGNORECASE):
         return -num
     return num
 
@@ -354,9 +361,10 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
       "Purchase" separately from "Other charges"), so the LLM can return a partial
       figure. We therefore trust per-side only when both totals are present and
       they reproduce the balance change (``|total_debit − total_credit|`` ==
-      ``|closing − opening|``); otherwise the totals are a subtotal and we use the
-      balance net instead. With no balances to cross-check, per-side is used
-      best-effort.
+      ``|closing − opening|``, or ``opening + closing`` on a zero-crossing where
+      neither balance is explicitly marked ``DR`` and an LLM stripped ``CR``
+      from one side); otherwise the totals are a subtotal and we use the balance
+      net instead. With no balances to cross-check, per-side is used best-effort.
 
     Returns the mismatches found; empty when everything agrees or the statement
     printed nothing to check against.
@@ -364,10 +372,12 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
     if not summary:
         return []
 
+    raw_opening = summary.get("opening_balance")
+    raw_closing = summary.get("closing_balance")
     td = _amount_num(summary.get("total_debit"))
     tc = _amount_num(summary.get("total_credit"))
-    opening = _balance_num(summary.get("opening_balance"))
-    closing = _balance_num(summary.get("closing_balance"))
+    opening = _balance_num(raw_opening)
+    closing = _balance_num(raw_closing)
     sum_debit = sum(_amount_num(t.get("debit")) or 0.0 for t in txns)
     sum_credit = sum(_amount_num(t.get("credit")) or 0.0 for t in txns)
     bal_net = (
@@ -376,11 +386,12 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
 
     # Per-side totals are trustworthy grand-totals only if they can't be a silent
     # subtotal — i.e. no balances to check against, or they match the balance net.
-    # Also accept ``opening + closing`` when both balances are positive and
-    # ``|td - tc|`` matches it: an overpaid credit card crossing zero has one
-    # balance printed 'CR', and if the LLM strips 'CR', ``|closing - opening|``
-    # drops by 2 * credit_balance while ``opening + closing`` reproduces the
-    # true net (and both debit and credit sums are still checked independently).
+    # Also accept ``opening + closing`` when both balances are positive (and not
+    # both explicitly marked DR) and ``|td - tc|`` matches it: an overpaid credit
+    # card crossing zero has one balance printed 'CR', and if the LLM strips 'CR',
+    # ``|closing - opening|`` drops by 2 * credit_balance while ``opening + closing``
+    # reproduces the true net (and both debit and credit sums are still checked
+    # independently).
     side_trustworthy = False
     if td is not None and tc is not None:
         if bal_net is None or _within_tolerance(abs(td - tc), bal_net):
@@ -390,6 +401,7 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
             and closing is not None
             and opening > 0
             and closing > 0
+            and not (_has_dr_suffix(raw_opening) and _has_dr_suffix(raw_closing))
             and _within_tolerance(abs(td - tc), opening + closing)
         ):
             side_trustworthy = True

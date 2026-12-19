@@ -428,9 +428,27 @@ def test_cc_icici_parsing_config_validates_amazon_pay_statement(monkeypatch):
 
 def test_reconcile_handles_overpaid_cc_credit_balance():
     """Overpaid credit cards print a 'CR' balance (negative due). Reconcile
-    must accept both 'CR'-suffixed balances and zero-crossings where the LLM
-    dropped 'CR' while preserving exact per-side totals."""
-    from src.statement_validator import reconcile_mismatches
+    must accept both 'CR'-suffixed balances (with or without space, and even
+    without per-side totals) and zero-crossings where the LLM dropped 'CR'
+    while preserving exact per-side totals."""
+    from src.statement_validator import _balance_num, reconcile_mismatches
+
+    # Direct _balance_num boundary checks
+    assert _balance_num("8,012.70 CR") == -8012.70
+    assert _balance_num("8,012.70CR") == -8012.70
+    assert _balance_num("-8,012.70 CR") == -8012.70
+    assert _balance_num("8,012.70 DR") == 8012.70
+    assert _balance_num(None) is None
+
+    # Balance-only zero-crossing (no total_debit/total_credit) relies directly
+    # on _balance_num negating CR.
+    assert (
+        reconcile_mismatches(
+            [{"debit": "16026.76", "credit": ""}],
+            {"opening_balance": "8,012.70CR", "closing_balance": "8,014.06"},
+        )
+        == []
+    )
 
     # Aug 2026: paid twice -> closing balance 8,012.70 CR (-8,012.70)
     aug_txns = [
@@ -463,6 +481,18 @@ def test_reconcile_handles_overpaid_cc_credit_balance():
         )
         == []
     )
+
+    # Explicit DR on both balances disables the stripped-CR zero-crossing escape.
+    dr_both = reconcile_mismatches(
+        [{"debit": "1500.00", "credit": ""}],
+        {
+            "opening_balance": "1,000.00 DR",
+            "closing_balance": "500.00 DR",
+            "total_debit": "1,500.00",
+            "total_credit": "0.00",
+        },
+    )
+    assert len(dr_both) == 1 and dr_both[0].label == "net"
 
     # Sep 2026: opening balance 8,012.70 CR -> closing 8,014.06
     sep_txns = [{"debit": "16026.76", "credit": ""}]

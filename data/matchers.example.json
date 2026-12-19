@@ -13,6 +13,7 @@
     "category": "Transfer:Credit Card",
     "debit": true,
     "use_regex": true,
+    "override_history": true,
     "description": [
       "\\bicici c-\\d"
     ]
