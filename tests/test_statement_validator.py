@@ -330,14 +330,19 @@ def test_count_heuristic_is_one_sided():
     assert any("count_mismatch" in f for f in res.statement_flags)
 
 
-def test_cc_icici_parsing_config_validates_amazon_pay_statement():
+def test_cc_icici_parsing_config_validates_amazon_pay_statement(monkeypatch):
     """Verify data/configs/cc-icici.json loads, extracts the statement period
-    upper bound, applies statement_cycle_end_day=12, and validates rows."""
+    upper bound, applies statement_cycle_end_day=12, validates clean rows, and
+    rejects non-PDF sheets instead of mis-signing unsigned debit columns."""
+    from unittest.mock import MagicMock
+
     from src.constants import PARSING_CONFIG
+    from src.interfaces import DataSourceFile
     from src.transaction_processor import TransactionProcessor
 
     assert "cc-icici" in PARSING_CONFIG
     cfg = PARSING_CONFIG["cc-icici"]
+    assert "column_map" not in cfg
     assert cfg["statement_cycle_end_day"] == 12
     assert TransactionProcessor._apply_cycle_end(
         datetime.datetime(2026, 11, 30), cfg
@@ -348,6 +353,7 @@ def test_cc_icici_parsing_config_validates_amazon_pay_statement():
         "20/11/2026 14613628421 AMAZON PAY IN E COMMERC BANGALORE IN 180 3,619.05\n"
         "26/11/2026 14647498665 BBPS Payment received 0 35,054.69 CR\n"
         "08/12/2026 14730281266 AMAZON PAY IN GROCERY BANGALORE IN 58 1,174.00\n"
+        "18/12/2026 14730299999 AFTER PERIOD ROW 10 50.00\n"
     )
     txns = [
         {
@@ -369,11 +375,13 @@ def test_cc_icici_parsing_config_validates_amazon_pay_statement():
             "credit": "",
         },
     ]
+    # Pass stmt_end_date=None so 08/12/2026 and the negative 18/12/2026 check
+    # depend strictly on statement_period_patterns matching "December 12, 2026".
     res = validate_statement(
         txns,
         text,
         cfg,
-        stmt_end_date=datetime.datetime(2026, 12, 12),
+        stmt_end_date=None,
         today=datetime.datetime(2026, 12, 19),
         summary={
             "total_debit": "4793.05",
@@ -385,3 +393,34 @@ def test_cc_icici_parsing_config_validates_amazon_pay_statement():
     assert len(res.passed) == 3
     assert res.flagged == []
     assert res.statement_flags == []
+
+    # 18/12/2026 is past Dec 12 + 5 grace days (Dec 17) yet before today=Dec 19.
+    after_end_res = validate_statement(
+        [
+            {
+                "date": "18/12/2026",
+                "description": "AFTER PERIOD ROW",
+                "debit": "50.00",
+                "credit": "",
+            }
+        ],
+        text,
+        cfg,
+        stmt_end_date=None,
+        today=datetime.datetime(2026, 12, 19),
+    )
+    assert len(after_end_res.flagged) == 1
+    assert any("date_after_end" in r for r in after_end_res.flagged[0][1])
+
+    # Non-PDF statement using PDF-only cc-icici config fails loudly instead of
+    # booking unsigned debits as credits.
+    monkeypatch.setattr("src.transaction_processor.CC_ACCOUNTS", ["cc-icici-amazonpay"])
+    mock_ds = MagicMock()
+    mock_ds.list_statement_file_details.return_value = [
+        DataSourceFile(id="f_csv", name="cc-icici-amazonpay-2026-11.csv")
+    ]
+    mock_ds.get_processed_statements.return_value = {}
+    proc = TransactionProcessor(mock_ds)
+    assert proc.get_new_transactions_from_statements("cc", {}) == []
+    assert "cc-icici-amazonpay-2026-11.csv" in proc.failed_files
+    assert "PDF-only" in proc.failed_files["cc-icici-amazonpay-2026-11.csv"]

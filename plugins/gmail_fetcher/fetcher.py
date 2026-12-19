@@ -33,9 +33,21 @@ _SUBJECT_PERIOD_RE = re.compile(
 )
 
 
+def _month_for_statement_date(ref_date: datetime) -> str:
+    """Map a statement end/arrival date to its ``YYYY-MM`` filename bucket.
+
+    Statements arriving or ending before the 15th belong to the previous month
+    (matching Gajana's ``statement_cycle_end_day`` convention); on/after the
+    15th they belong to that month.
+    """
+    if ref_date.day < 15:
+        return (ref_date - timedelta(days=20)).strftime("%Y-%m")
+    return ref_date.strftime("%Y-%m")
+
+
 def _statement_month_from_message(msg: dict) -> str:
     """Derive the ``YYYY-MM`` statement month from an email's subject period
-    when present, falling back to the email's internal arrival date."""
+    end date when present, falling back to the email's internal arrival date."""
     headers = msg.get("payload", {}).get("headers", [])
     subject = ""
     for hdr in headers:
@@ -45,23 +57,15 @@ def _statement_month_from_message(msg: dict) -> str:
 
     match = _SUBJECT_PERIOD_RE.search(subject)
     if match:
-        start_str = " ".join(match.group(1).split())
+        end_str = " ".join(match.group(2).split())
         for fmt in ("%B %d, %Y", "%b %d, %Y"):
             try:
-                return datetime.strptime(start_str, fmt).strftime("%Y-%m")
+                return _month_for_statement_date(datetime.strptime(end_str, fmt))
             except ValueError:
                 continue
 
     internal_date = int(msg["internalDate"]) / 1000.0
-    msg_date = datetime.fromtimestamp(internal_date)
-
-    # Bank statements usually arrive early in the following month.
-    # If received before the 15th, assign it to the previous month.
-    if msg_date.day < 15:
-        # Subtract enough days to safely land in the previous month
-        statement_date = msg_date - timedelta(days=20)
-        return statement_date.strftime("%Y-%m")
-    return msg_date.strftime("%Y-%m")
+    return _month_for_statement_date(datetime.fromtimestamp(internal_date))
 
 
 class GmailFetcher:

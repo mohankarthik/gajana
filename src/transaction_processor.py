@@ -820,6 +820,11 @@ class TransactionProcessor:
                     else:
                         df = None
                 else:
+                    if not config.get("column_map"):
+                        raise ValueError(
+                            f"Config '{config_key}' is PDF-only (no column_map); "
+                            f"cannot parse non-PDF '{file_name}'."
+                        )
                     first_sheet_name = self.data_source.get_first_sheet_name_from_file(
                         file_id
                     )

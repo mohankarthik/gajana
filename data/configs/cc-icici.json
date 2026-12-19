@@ -1,19 +1,4 @@
 {
-    "header_patterns": [
-        [
-            "Date",
-            "SerNo.",
-            "Transaction Details",
-            "Reward Points",
-            "Intl.# amount",
-            "Amount"
-        ]
-    ],
-    "column_map": {
-        "Date": "date",
-        "Transaction Details": "description",
-        "Amount": "amount"
-    },
     "date_formats": [
         "%d/%m/%Y",
         "%B %d, %Y",
