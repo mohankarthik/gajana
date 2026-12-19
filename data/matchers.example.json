@@ -11,6 +11,14 @@
   },
   {
     "category": "Transfer:Credit Card",
+    "debit": true,
+    "use_regex": true,
+    "description": [
+      "\\bicici c-\\d"
+    ]
+  },
+  {
+    "category": "Transfer:Credit Card",
     "description": [
       "creditcard payment",
       "amazon pay credit car"

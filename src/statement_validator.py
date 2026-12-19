@@ -96,6 +96,23 @@ def _amount_num(raw: Any) -> Optional[float]:
     return float(m.group()) if m else None
 
 
+def _balance_num(raw: Any) -> Optional[float]:
+    """Parse a printed opening/closing balance, treating trailing 'CR'/'Cr'
+    as negative.
+
+    Credit card statements print overpaid (credit) balances with a 'CR' suffix
+    (e.g. '8,012.70 CR') while positive balances due are unsigned. Negating
+    'CR' balances keeps ``|closing - opening|`` exact across zero-crossings
+    and stays invariant when both bank balances carry 'Cr'.
+    """
+    num = _amount_num(raw)
+    if num is None:
+        return None
+    if num > 0 and re.search(r"\bcr\.?$", str(raw).strip(), re.IGNORECASE):
+        return -num
+    return num
+
+
 def _amount_in_text(raw: Any, norm_text: str) -> bool:
     """True if the amount appears in the source (comma-insensitive)."""
     num = _amount_num(raw)
@@ -349,8 +366,8 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
 
     td = _amount_num(summary.get("total_debit"))
     tc = _amount_num(summary.get("total_credit"))
-    opening = _amount_num(summary.get("opening_balance"))
-    closing = _amount_num(summary.get("closing_balance"))
+    opening = _balance_num(summary.get("opening_balance"))
+    closing = _balance_num(summary.get("closing_balance"))
     sum_debit = sum(_amount_num(t.get("debit")) or 0.0 for t in txns)
     sum_credit = sum(_amount_num(t.get("credit")) or 0.0 for t in txns)
     bal_net = (
@@ -359,11 +376,23 @@ def reconcile_mismatches(txns: list[dict], summary: Optional[dict]) -> list["Mis
 
     # Per-side totals are trustworthy grand-totals only if they can't be a silent
     # subtotal — i.e. no balances to check against, or they match the balance net.
-    side_trustworthy = (
-        td is not None
-        and tc is not None
-        and (bal_net is None or _within_tolerance(abs(td - tc), bal_net))
-    )
+    # Also accept ``opening + closing`` when both balances are positive and
+    # ``|td - tc|`` matches it: an overpaid credit card crossing zero has one
+    # balance printed 'CR', and if the LLM strips 'CR', ``|closing - opening|``
+    # drops by 2 * credit_balance while ``opening + closing`` reproduces the
+    # true net (and both debit and credit sums are still checked independently).
+    side_trustworthy = False
+    if td is not None and tc is not None:
+        if bal_net is None or _within_tolerance(abs(td - tc), bal_net):
+            side_trustworthy = True
+        elif (
+            opening is not None
+            and closing is not None
+            and opening > 0
+            and closing > 0
+            and _within_tolerance(abs(td - tc), opening + closing)
+        ):
+            side_trustworthy = True
 
     mismatches: list[Mismatch] = []
 

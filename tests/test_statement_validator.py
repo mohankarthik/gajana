@@ -424,3 +424,90 @@ def test_cc_icici_parsing_config_validates_amazon_pay_statement(monkeypatch):
     assert proc.get_new_transactions_from_statements("cc", {}) == []
     assert "cc-icici-amazonpay-2026-11.csv" in proc.failed_files
     assert "PDF-only" in proc.failed_files["cc-icici-amazonpay-2026-11.csv"]
+
+
+def test_reconcile_handles_overpaid_cc_credit_balance():
+    """Overpaid credit cards print a 'CR' balance (negative due). Reconcile
+    must accept both 'CR'-suffixed balances and zero-crossings where the LLM
+    dropped 'CR' while preserving exact per-side totals."""
+    from src.statement_validator import reconcile_mismatches
+
+    # Aug 2026: paid twice -> closing balance 8,012.70 CR (-8,012.70)
+    aug_txns = [
+        {"debit": "40629.10", "credit": ""},
+        {"debit": "", "credit": "96386.55"},
+    ]
+    assert (
+        reconcile_mismatches(
+            aug_txns,
+            {
+                "opening_balance": "47,744.75",
+                "closing_balance": "8,012.70 CR",
+                "total_debit": "40,629.10",
+                "total_credit": "96,386.55",
+            },
+        )
+        == []
+    )
+    # Even if LLM strips 'CR' from closing_balance, per-side totals corroborate
+    # the zero-crossing (|40629.10 - 96386.55| == 47744.75 + 8012.70).
+    assert (
+        reconcile_mismatches(
+            aug_txns,
+            {
+                "opening_balance": "47,744.75",
+                "closing_balance": "8,012.70",
+                "total_debit": "40,629.10",
+                "total_credit": "96,386.55",
+            },
+        )
+        == []
+    )
+
+    # Sep 2026: opening balance 8,012.70 CR -> closing 8,014.06
+    sep_txns = [{"debit": "16026.76", "credit": ""}]
+    assert (
+        reconcile_mismatches(
+            sep_txns,
+            {
+                "opening_balance": "8,012.70 CR",
+                "closing_balance": "8,014.06",
+                "total_debit": "16,026.76",
+                "total_credit": "0.00",
+            },
+        )
+        == []
+    )
+    assert (
+        reconcile_mismatches(
+            sep_txns,
+            {
+                "opening_balance": "8,012.70",
+                "closing_balance": "8,014.06",
+                "total_debit": "16,026.76",
+                "total_credit": "0.00",
+            },
+        )
+        == []
+    )
+
+    # Corrupted transactions still fail per-side checks even across zero-crossing.
+    corrupt = reconcile_mismatches(
+        [{"debit": "10000.00", "credit": ""}],
+        {
+            "opening_balance": "8,012.70",
+            "closing_balance": "8,014.06",
+            "total_debit": "16,026.76",
+            "total_credit": "0.00",
+        },
+    )
+    assert len(corrupt) == 1 and corrupt[0].gross
+
+    # Bank statement where BOTH opening and closing carry 'Cr' stays invariant.
+    assert (
+        reconcile_mismatches(
+            [{"debit": "", "credit": "5000.00"}],
+            {"opening_balance": "10,000.00 Cr", "closing_balance": "15,000.00 Cr"},
+        )
+        == []
+    )
