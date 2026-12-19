@@ -90,12 +90,13 @@ def evaluate_health(
     latest_txn_date: Optional[datetime.datetime],
     today: Optional[datetime.date] = None,
     quarantined_files: Optional[dict[str, int]] = None,
+    failed_files: Optional[dict[str, str]] = None,
 ) -> tuple[bool, str]:
     """Fold the daily run's signals into a single (is_up, message) verdict.
 
-    DOWN if the pipeline raised, if any statements were quarantined for review,
-    if no new statement PDF has arrived in STALE_DAYS, or if the newest
-    transaction in the log is older than STALE_DAYS.
+    DOWN if the pipeline raised, if any statements failed to parse or were
+    quarantined for review, if no new statement PDF has arrived in STALE_DAYS,
+    or if the newest transaction in the log is older than STALE_DAYS.
     """
     today = today or datetime.date.today()
     state = load_state()
@@ -103,6 +104,12 @@ def evaluate_health(
 
     if pipeline_error:
         problems.append(f"pipeline error: {pipeline_error}")
+
+    if failed_files:
+        failed_str = ", ".join(
+            f"{f} ({reason})" for f, reason in sorted(failed_files.items())
+        )
+        problems.append(f"parse failed: {failed_str}")
 
     if quarantined_files:
         total_quarantined = sum(quarantined_files.values())

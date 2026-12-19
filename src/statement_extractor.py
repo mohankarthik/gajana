@@ -43,6 +43,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from pypdf import PdfReader
 
+from src.pdf_parser import sanitize_simple_font_widths
 from src.utils import is_card_bill_payment_or_cashback
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,7 @@ def read_pdf_pages(data: bytes, passwords: Sequence[str] = ()) -> List[str]:
                 logger.warning(f"Decrypt attempt #{idx} errored: {e}")
         else:
             raise ValueError("PDF is encrypted and no configured password opened it.")
+    sanitize_simple_font_widths(reader)
     return [page.extract_text(extraction_mode="layout") or "" for page in reader.pages]
 
 

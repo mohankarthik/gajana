@@ -228,6 +228,95 @@ def test_run_daily_mode_merges_review_write_failures_with_unresolved_review(
     assert "bad.pdf (1)" in captured_push["msg"]
 
 
+def test_health_down_on_failed_files():
+    monitor.record_pdf_fetch(1, today=TODAY)
+    is_up, msg = monitor.evaluate_health(
+        pipeline_error=None,
+        new_pdf_count=0,
+        latest_txn_date=_dt(2026, 7, 2),
+        today=TODAY,
+        failed_files={"bank-axis-mini-2026-11.pdf": "LimitReachedError"},
+    )
+    assert is_up is False
+    assert "parse failed: bank-axis-mini-2026-11.pdf (LimitReachedError)" in msg
+
+
+def test_run_daily_mode_propagates_failed_files(monkeypatch):
+    import main
+    from unittest.mock import MagicMock
+
+    mock_ds = MagicMock()
+    mock_ds.get_unresolved_review_counts.return_value = {}
+    mock_processor = MagicMock()
+    mock_processor.quarantined_files = {}
+    mock_processor.failed_files = {"bank-axis-mini-2026-11.pdf": "decryption failed"}
+    mock_categorizer = MagicMock()
+
+    captured_push = {}
+    monkeypatch.setattr(
+        main.monitor,
+        "push_daily",
+        lambda is_up, msg: captured_push.update(is_up=is_up, msg=msg),
+    )
+    monkeypatch.setattr(main, "run_normal_mode", lambda proc, cat: [])
+    monkeypatch.setattr(main, "_latest_txn_date", lambda proc: datetime.datetime.now())
+    monitor.record_pdf_fetch(1, today=datetime.date.today())
+
+    main.run_daily_mode(mock_ds, mock_processor, mock_categorizer, fetch_days=1)
+    assert captured_push["is_up"] is False
+    assert (
+        "parse failed: bank-axis-mini-2026-11.pdf (decryption failed)"
+        in captured_push["msg"]
+    )
+
+
+def test_transaction_processor_tracks_pdf_parse_failures(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from src.transaction_processor import TransactionProcessor
+
+    mock_ds = MagicMock()
+    proc = TransactionProcessor(mock_ds)
+
+    class _FailParser:
+        primary_model = "gemini"
+        fallback_model = "claude"
+        last_error = "decryption failed"
+
+        def parse_pdf_with_text(self, pdf_bytes, password, models=None):
+            return [], "", {}
+
+    monkeypatch.setattr("src.pdf_parser.PDFParser", _FailParser)
+    monkeypatch.setattr(
+        "src.statement_extractor.extract_statement_bytes",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    txns, clean = proc._parse_validate_pdf(
+        b"bad", "", {}, "bank-axis-mini", None, "bank-axis-mini-2026-11.pdf"
+    )
+    assert txns == []
+    assert clean is False
+    assert proc.failed_files == {"bank-axis-mini-2026-11.pdf": "decryption failed"}
+
+    # Legitimate 0-txn statement (last_error=None) clears failed_files.
+    class _EmptyOkParser:
+        primary_model = "gemini"
+        fallback_model = "claude"
+        last_error = None
+
+        def parse_pdf_with_text(self, pdf_bytes, password, models=None):
+            return [], "No transactions this cycle", {}
+
+    monkeypatch.setattr("src.pdf_parser.PDFParser", _EmptyOkParser)
+    txns, clean = proc._parse_validate_pdf(
+        b"empty", "", {}, "bank-axis-mini", None, "bank-axis-mini-2026-11.pdf"
+    )
+    assert txns == []
+    assert clean is False
+    assert proc.failed_files == {}
+
+
 def test_push_noop_when_url_empty(monkeypatch):
     called = {"n": 0}
 

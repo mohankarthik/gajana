@@ -55,6 +55,7 @@ class TransactionProcessor:
         self.data_source = data_source
         self.addon_cards = addon_cards if addon_cards is not None else ADDON_CARDS
         self.quarantined_files: dict[str, int] = {}
+        self.failed_files: dict[str, str] = {}
         self.review_write_failed_files: dict[str, int] = {}
         self._soft_flagged_files: set[str] = set()
         self._pending_cache_updates: dict[str, dict[str, Any]] = {}
@@ -210,6 +211,7 @@ class TransactionProcessor:
             st = extract_statement_bytes(pdf_bytes, file_name, pw_list)
             if st.verified:
                 self.quarantined_files.pop(file_name, None)
+                self.failed_files.pop(file_name, None)
                 self._soft_flagged_files.discard(file_name)
                 passed_txns = [
                     {
@@ -243,7 +245,13 @@ class TransactionProcessor:
         parser = PDFParser()
         txns, text, summary = parser.parse_pdf_with_text(pdf_bytes, password)
         if not txns:
+            parse_err = getattr(parser, "last_error", None)
+            if isinstance(parse_err, str) and parse_err:
+                self.failed_files[file_name] = parse_err
+            else:
+                self.failed_files.pop(file_name, None)
             return [], False
+        self.failed_files.pop(file_name, None)
 
         result = validate_statement(
             txns, text, account_config, stmt_end_date, summary=summary
@@ -1151,6 +1159,7 @@ class TransactionProcessor:
                             }
                     logger.info(f"0 txns or empty DataFrame from '{file_name}'.")
             except Exception as e:
+                self.failed_files[file_name] = f"{type(e).__name__}: {e}"
                 logger.error(f"Failed to process sheet '{file_name}': {e}", exc_info=e)
 
         if all_parsed_txns:

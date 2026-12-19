@@ -348,3 +348,157 @@ def test_parse_pdf_with_text_model_override(mock_complete):
     parser.parse_pdf_with_text(get_minimal_pdf_bytes(), models=[parser.fallback_model])
 
     assert mock_complete.call_args.kwargs["family"] == "claude"
+
+
+def _make_pdf_with_overlong_widths(
+    width_count: int = 257, in_xobject: bool = False
+) -> bytes:
+    """Build a real PDF whose simple font has >256 /Widths entries, reproducing
+    Axis Bank PDFs that trip pypdf >= 7.3's LimitReachedError."""
+    from pypdf.generic import (
+        ArrayObject,
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+        NumberObject,
+    )
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+
+    font_dict = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/TrueType"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+            NameObject("/FirstChar"): NumberObject(1),
+            NameObject("/LastChar"): NumberObject(255),
+            NameObject("/Widths"): ArrayObject(
+                [NumberObject(500) for _ in range(width_count)]
+            ),
+        }
+    )
+    font_ref = writer._add_object(font_dict)
+
+    if in_xobject:
+        xobj = DecodedStreamObject()
+        xobj.set_data(b"BT /F1 12 Tf (Hello XObj) Tj ET")
+        xobj[NameObject("/Type")] = NameObject("/XObject")
+        xobj[NameObject("/Subtype")] = NameObject("/Form")
+        xobj[NameObject("/BBox")] = ArrayObject(
+            [NumberObject(0), NumberObject(0), NumberObject(200), NumberObject(200)]
+        )
+        xobj[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        xobj_ref = writer._add_object(xobj)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/XObject"): DictionaryObject({NameObject("/Fm0"): xobj_ref})}
+        )
+        content = DecodedStreamObject()
+        content.set_data(b"/Fm0 Do")
+    else:
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        content = DecodedStreamObject()
+        content.set_data(b"BT /F1 12 Tf (AXIS TXN 123.45) Tj ET")
+
+    page[NameObject("/Contents")] = writer._add_object(content)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+@patch("src.pdf_parser.llm_client.complete")
+def test_overlong_simple_font_widths_sanitized_in_parser_and_extractor(mock_complete):
+    """Reproduces pypdf >= 7.3 LimitReachedError (257 > 256) on Axis PDFs and
+    verifies both StatementExtractor.read_pdf_pages and PDFParser recover."""
+    from pypdf import PdfReader
+    from pypdf.errors import LimitReachedError
+
+    from src.pdf_parser import sanitize_simple_font_widths
+    from src.statement_extractor import read_pdf_pages
+
+    pdf_bytes = _make_pdf_with_overlong_widths(width_count=257)
+
+    # Without sanitization, pypdf 7.3+ raises LimitReachedError.
+    raw_reader = PdfReader(io.BytesIO(pdf_bytes))
+    with pytest.raises(LimitReachedError, match="Too many character widths"):
+        raw_reader.pages[0].extract_text()
+
+    # sanitize_simple_font_widths trims the array and unblocks extraction.
+    assert sanitize_simple_font_widths(raw_reader) == 1
+    assert "AXIS TXN 123.45" in raw_reader.pages[0].extract_text()
+
+    # Deterministic extractor's read_pdf_pages succeeds end-to-end.
+    pages = read_pdf_pages(pdf_bytes)
+    assert len(pages) == 1
+    assert "AXIS TXN 123.45" in pages[0]
+
+    # PDFParser also succeeds and returns the extracted text oracle.
+    mock_complete.return_value = make_llm_response(
+        [{"date": "2026-11-05", "description": "AXIS TXN", "debit": "123.45"}]
+    )
+    parser = PDFParser()
+    txns, text, _summary = parser.parse_pdf_with_text(pdf_bytes)
+    assert len(txns) == 1
+    assert "AXIS TXN 123.45" in text
+    assert parser.last_error is None
+
+
+def test_sanitize_simple_font_widths_traverses_xobjects():
+    from pypdf import PdfReader
+
+    from src.pdf_parser import sanitize_simple_font_widths
+
+    pdf_bytes = _make_pdf_with_overlong_widths(width_count=257, in_xobject=True)
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    assert sanitize_simple_font_widths(reader) == 1
+    # Re-running is idempotent.
+    assert sanitize_simple_font_widths(reader) == 0
+
+
+@patch("src.pdf_parser.PdfReader")
+@patch("src.pdf_parser.llm_client.complete")
+def test_text_extraction_error_is_nonfatal_for_vision(mock_complete, mock_reader_class):
+    """If pypdf text extraction still raises on a quirky PDF, vision parsing
+    continues so rows can route to Review rather than dropping to 0."""
+    mock_reader = MagicMock()
+    mock_reader_class.return_value = mock_reader
+    mock_reader.is_encrypted = False
+    mock_page = MagicMock()
+    mock_page.extract_text.side_effect = RuntimeError("corrupt font stream")
+    mock_reader.pages = [mock_page]
+
+    mock_complete.return_value = make_llm_response(
+        [{"date": "2026-11-05", "description": "vision ok", "debit": "50.00"}]
+    )
+    parser = PDFParser()
+    txns, text, _summary = parser.parse_pdf_with_text(b"pdf_bytes")
+
+    assert len(txns) == 1
+    assert txns[0]["description"] == "vision ok"
+    assert text == ""
+    assert parser.last_error is None
+
+
+@patch("src.pdf_parser.PdfReader")
+@patch("src.pdf_parser.llm_client.complete")
+def test_pdf_parser_sets_last_error_when_all_models_fail_with_text(
+    mock_complete, mock_reader_class
+):
+    mock_reader = MagicMock()
+    mock_reader_class.return_value = mock_reader
+    mock_reader.is_encrypted = False
+    mock_page = MagicMock()
+    mock_page.extract_text.return_value = "some text"
+    mock_reader.pages = [mock_page]
+
+    mock_complete.side_effect = LLMGatewayError("gateway down")
+    parser = PDFParser()
+    txns, text, _summary = parser.parse_pdf_with_text(b"pdf_bytes")
+
+    assert txns == []
+    assert text == "some text"
+    assert parser.last_error == "all models failed"

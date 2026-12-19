@@ -520,11 +520,15 @@ def run_daily_mode(
     else:
         quarantined_to_report = processor.quarantined_files
 
+    raw_failed = getattr(processor, "failed_files", None)
+    failed_to_report = dict(raw_failed) if isinstance(raw_failed, dict) else None
+
     is_up, msg = monitor.evaluate_health(
         pipeline_error=pipeline_error,
         new_pdf_count=new_pdf_count,
         latest_txn_date=latest_txn_date,
         quarantined_files=quarantined_to_report,
+        failed_files=failed_to_report,
     )
     monitor.push_daily(is_up, msg)
     logger.info(f"Daily mode finished. health={'UP' if is_up else 'DOWN'} | {msg}")
