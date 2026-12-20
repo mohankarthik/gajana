@@ -46,3 +46,5 @@ BANK_ACCOUNTS: list[str] = _s["bank_accounts"]
 BANK_TRANSACTIONS_FULL_RANGE = f"{BANK_TRANSACTIONS_SHEET_NAME}!{_BANK_DATA_RANGE}"
 CC_TRANSACTIONS_FULL_RANGE = f"{CC_TRANSACTIONS_SHEET_NAME}!{_CC_DATA_RANGE}"
 ADDON_CARDS: dict[str, Any] = _s.get("addon_cards", {})
+# Categories retired from future auto-categorization (historical rows stay intact).
+RETIRED_CATEGORIES: list[str] = list(_s.get("retired_categories", []))

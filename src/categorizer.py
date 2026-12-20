@@ -17,12 +17,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterable
 from typing import Any, Hashable, Optional
 
 from src.category_index import CategoryIndex
 from src.constants import DEFAULT_CATEGORY, MATCHERS_FILE_PATH
 from src.llm_categorizer import LLMCategorizer
-from src.settings import ADDON_CARDS
+from src.settings import ADDON_CARDS, RETIRED_CATEGORIES
 from src.addon_tracker import (
     _clean_remark_str,
     is_card_bill_payment_or_cashback,
@@ -76,6 +77,7 @@ class Categorizer:
         index: Optional[CategoryIndex] = None,
         llm: Optional[LLMCategorizer] = None,
         addon_cards: Optional[dict[str, Any]] = None,
+        retired_categories: Optional[Iterable[str]] = None,
     ) -> None:
         """Constructor.
 
@@ -84,12 +86,20 @@ class Categorizer:
             index: Pre-built CategoryIndex (lookup + fuzzy). None disables those layers.
             llm: LLMCategorizer for novel-merchant fallback. None disables that layer.
             addon_cards: Add-on cards configuration. Defaults to ADDON_CARDS.
+            retired_categories: Categories excluded from all auto-categorization layers.
+                Defaults to RETIRED_CATEGORIES from settings.json.
         """
         self.matchers: list[dict[str, Any]] = []
         self.index = index
         self.llm = llm
         self.addon_cards = addon_cards if addon_cards is not None else ADDON_CARDS
         self.addon_primaries, self.addon_users = parse_addon_config(self.addon_cards)
+        raw_retired = (
+            retired_categories if retired_categories is not None else RETIRED_CATEGORIES
+        )
+        self.retired_categories: set[str] = {
+            str(c).strip().lower() for c in raw_retired if str(c).strip()
+        }
         self.allowed_categories: list[str] = []
         self.examples: dict[str, list[str]] = {}
         try:
@@ -129,8 +139,12 @@ class Categorizer:
             t
             for t in historical_txns
             if not is_reimbursable_addon_row(t, self.addon_cards)
+            and str(t.get("category") or "").strip().lower()
+            not in self.retired_categories
         ]
-        self.index = CategoryIndex().build(filtered_txns)
+        self.index = CategoryIndex().build(
+            filtered_txns, retired_categories=self.retired_categories
+        )
 
         cats: set[str] = set()
         for txn in filtered_txns:
@@ -139,7 +153,11 @@ class Categorizer:
                 cats.add(str(c))
         for m in self.matchers:
             c = m.get("category")
-            if c and c != DEFAULT_CATEGORY:
+            if (
+                c
+                and c != DEFAULT_CATEGORY
+                and str(c).strip().lower() not in self.retired_categories
+            ):
                 cats.add(str(c))
         self.allowed_categories = sorted(cats)
         self.examples = LLMCategorizer.build_examples(
@@ -162,6 +180,9 @@ class Categorizer:
 
         for matcher in self.matchers:
             if override_only and not matcher.get("override_history", False):
+                continue
+            matcher_cat = matcher.get("category", DEFAULT_CATEGORY)
+            if str(matcher_cat).strip().lower() in self.retired_categories:
                 continue
             if (
                 "debit" in matcher
@@ -312,6 +333,8 @@ class Categorizer:
                 lk_cat, _conf, lk_src = self.index.lookup(
                     txn.get("description"), txn["amount"]
                 )
+                if lk_cat and str(lk_cat).strip().lower() in self.retired_categories:
+                    lk_cat, lk_src = None, None
 
             # Layer 1: exact lookup wins outright.
             if lk_src == "exact" and lk_cat:

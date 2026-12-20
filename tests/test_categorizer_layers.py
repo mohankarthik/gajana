@@ -193,3 +193,128 @@ def test_creditcard_payment_not_automobile():
         t = [{"description": desc, "amount": -900, "account": "bank-axis-primary"}]
         c.categorize(t)
         assert t[0]["category"] == "Expense:Automobile", desc
+
+
+def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
+    """Retired categories must never be emitted by exact history, rules,
+    fuzzy lookup, LLM cache, or fresh LLM classification — while active
+    categories for the same payee still work."""
+    from src.category_index import CategoryIndex
+    from src.llm_categorizer import LLMCategorizer
+
+    matchers = tmp_path / "matchers.json"
+    matchers.write_text(
+        json.dumps(
+            [
+                {
+                    "category": "Income:Mini's Kitchen",
+                    "debit": False,
+                    "description": ["kitchen order"],
+                },
+                {
+                    "category": "Income:WOU",
+                    "debit": False,
+                    "description": ["wou payout"],
+                },
+            ]
+        )
+    )
+
+    cache = tmp_path / "llm_cache.json"
+    cache.write_text(
+        json.dumps({"upi/p2a/#/s harshit/hdfc/upi|CREDIT": "Income:Mini's Kitchen"})
+    )
+    mock_complete = mocker.patch(
+        "src.llm_categorizer.llm_client.complete_text",
+        return_value=('[{"i": 0, "category": "Income:WOU"}]', {}),
+    )
+    llm = LLMCategorizer(cache_file=str(cache), enabled=True)
+    llm._client_ready = True
+
+    history = [
+        # Retired rows heavily outnumber the active row for a mixed payee
+        *[
+            {
+                "description": "UPI/P2A/111/MIXED PAYEE/HDFC/UPI",
+                "amount": 500,
+                "category": "Income:Mini's Kitchen",
+            }
+            for _ in range(5)
+        ],
+        {
+            "description": "UPI/P2A/222/MIXED PAYEE/HDFC/UPI",
+            "amount": 500,
+            "category": "Income:WOU",
+        },
+        # Retired-only rows that would otherwise trigger fuzzy match
+        *[
+            {
+                "description": f"UPI/P2A/{i}/OLD KITCHEN CUSTOMER/UPI",
+                "amount": 750,
+                "category": "Income:Mini's Kitchen",
+            }
+            for i in range(4)
+        ],
+    ]
+
+    c = Categorizer(
+        matchers_file=str(matchers),
+        llm=llm,
+        retired_categories=["Income:Mini's Kitchen"],
+    )
+    c.build_index(history)
+
+    assert "Income:Mini's Kitchen" not in c.allowed_categories
+    assert "Income:WOU" in c.allowed_categories
+    assert "Income:Mini's Kitchen" not in c.examples
+
+    # 1. Mixed payee skips retired majority and hits active Income:WOU exact.
+    mixed = {
+        "description": "UPI/P2A/999/MIXED PAYEE/HDFC/UPI",
+        "amount": 500,
+        "account": "bank-axis-mini",
+    }
+    # 2. Rule targeting retired category is skipped.
+    rule_hit = {
+        "description": "kitchen order #42",
+        "amount": 750,
+        "account": "bank-axis-mini",
+    }
+    # 3. Stale LLM cache hit for retired category is ignored and reclassified.
+    stale_cache = {
+        "description": "UPI/P2A/133141727427/S HARSHIT/HDFC/UPI/",
+        "amount": 750,
+        "account": "bank-axis-mini",
+    }
+    c.categorize([mixed, stale_cache])
+    assert mixed["category"] == "Income:WOU"
+    assert stale_cache["category"] == "Income:WOU"
+    mock_complete.assert_called_once()
+    assert "Mini's Kitchen" not in mock_complete.call_args.kwargs["system"]
+
+    # Rule targeting retired category must not match.
+    assert c._match_rules(rule_hit, is_debit=False) is None
+
+    # CategoryIndex.add() refuses retired categories, and a pre-built index
+    # containing a retired category cannot leak through Categorizer.categorize().
+    assert c.index is not None
+    c.index.add("FRESH KITCHEN PAYEE", 500, "Income:Mini's Kitchen")
+    assert c.index.lookup("FRESH KITCHEN PAYEE", 500) == (None, 0.0, None)
+
+    prebuilt = CategoryIndex().build(
+        [
+            {
+                "description": "PREBUILT RETIRED",
+                "amount": 300,
+                "category": "Income:Mini's Kitchen",
+            }
+        ]
+    )
+    c_prebuilt = Categorizer(
+        matchers_file=str(matchers),
+        index=prebuilt,
+        retired_categories=["income:mini's kitchen"],
+    )
+    t_pre = {"description": "PREBUILT RETIRED", "amount": 300, "account": "b"}
+    c_prebuilt.categorize([t_pre])
+    assert t_pre["category"] == "Uncategorized"

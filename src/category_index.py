@@ -22,6 +22,7 @@ import logging
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from typing import Any, Hashable, Optional
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ class CategoryIndex:
         }
         # parallel arrays: (vector, norm_len, category, sign)
         self._vecs: list[tuple[dict[str, float], float, str, bool]] = []
+        self._retired: set[str] = set()
         self._built = False
 
     @property
@@ -85,23 +87,29 @@ class CategoryIndex:
         self,
         historical_txns: list[dict[Hashable, Any]],
         addon_cards: Optional[dict[str, Any]] = None,
+        retired_categories: Optional[Iterable[str]] = None,
     ) -> "CategoryIndex":
         """Populate the index from labeled history.
 
         Only transactions with a usable category and parseable amount are kept.
-        Rows whose category is falsy or ``Uncategorized`` are skipped so the
-        table never learns the default label. Reimbursable add-on card purchases
-        and repayments are also skipped so household merchants are not learned
-        as Transfer.
+        Rows whose category is falsy, ``Uncategorized``, or in
+        ``retired_categories`` are skipped so the table never learns default or
+        closed labels. Reimbursable add-on card purchases and repayments are
+        also skipped so household merchants are not learned as Transfer.
         """
         from src.addon_tracker import is_reimbursable_addon_row
         from src.constants import DEFAULT_CATEGORY
 
         self._reset()
+        self._retired = {
+            str(c).strip().lower() for c in (retired_categories or ()) if str(c).strip()
+        }
         kept = 0
         for txn in historical_txns:
             cat = txn.get("category")
             if not cat or cat == DEFAULT_CATEGORY:
+                continue
+            if str(cat).strip().lower() in self._retired:
                 continue
             if is_reimbursable_addon_row(txn, addon_cards):
                 continue
@@ -205,6 +213,8 @@ class CategoryIndex:
         from src.constants import DEFAULT_CATEGORY
 
         if not category or category == DEFAULT_CATEGORY:
+            return
+        if str(category).strip().lower() in self._retired:
             return
         n = norm(desc)
         if not n:
