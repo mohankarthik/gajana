@@ -20,7 +20,7 @@ import re
 from collections.abc import Iterable
 from typing import Any, Hashable, Optional
 
-from src.category_index import CategoryIndex
+from src.category_index import CategoryIndex, normalize_retired_categories
 from src.constants import DEFAULT_CATEGORY, MATCHERS_FILE_PATH
 from src.llm_categorizer import LLMCategorizer
 from src.settings import ADDON_CARDS, RETIRED_CATEGORIES
@@ -97,9 +97,7 @@ class Categorizer:
         raw_retired = (
             retired_categories if retired_categories is not None else RETIRED_CATEGORIES
         )
-        self.retired_categories: set[str] = {
-            str(c).strip().lower() for c in raw_retired if str(c).strip()
-        }
+        self.retired_categories: set[str] = normalize_retired_categories(raw_retired)
         self.allowed_categories: list[str] = []
         self.examples: dict[str, list[str]] = {}
         try:
@@ -370,6 +368,8 @@ class Categorizer:
             for local, gi in enumerate(needs_llm):
                 if local in preds:
                     cat, src = preds[local]
+                    if str(cat).strip().lower() in self.retired_categories:
+                        continue
                     txns[gi]["category"] = cat
                     _flag_remark(txns[gi], LOWCONF_REMARK)
                     sources[src] = sources.get(src, 0) + 1

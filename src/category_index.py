@@ -55,6 +55,20 @@ def _sign(amount: Any) -> bool:
         return False
 
 
+def normalize_retired_categories(
+    retired_categories: Optional[Iterable[str] | str],
+) -> set[str]:
+    """Normalize a retired-categories collection into a lowercase set."""
+    if retired_categories is None:
+        return set()
+    items = (
+        [retired_categories]
+        if isinstance(retired_categories, str)
+        else retired_categories
+    )
+    return {str(c).strip().lower() for c in items if c is not None and str(c).strip()}
+
+
 class CategoryIndex:
     """Deterministic category lookup table + fuzzy nearest-neighbour fallback."""
 
@@ -101,9 +115,7 @@ class CategoryIndex:
         from src.constants import DEFAULT_CATEGORY
 
         self._reset()
-        self._retired = {
-            str(c).strip().lower() for c in (retired_categories or ()) if str(c).strip()
-        }
+        self._retired = normalize_retired_categories(retired_categories)
         kept = 0
         for txn in historical_txns:
             cat = txn.get("category")

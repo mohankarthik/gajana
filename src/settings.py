@@ -45,6 +45,26 @@ BANK_ACCOUNTS: list[str] = _s["bank_accounts"]
 
 BANK_TRANSACTIONS_FULL_RANGE = f"{BANK_TRANSACTIONS_SHEET_NAME}!{_BANK_DATA_RANGE}"
 CC_TRANSACTIONS_FULL_RANGE = f"{CC_TRANSACTIONS_SHEET_NAME}!{_CC_DATA_RANGE}"
+
+
+def _parse_str_list(raw: Any, key: str) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if isinstance(raw, list):
+        return [
+            str(item).strip() for item in raw if item is not None and str(item).strip()
+        ]
+    logger.warning(
+        f"Ignoring invalid {key} in {_SETTINGS_FILE} (expected list of strings)."
+    )
+    return []
+
+
 ADDON_CARDS: dict[str, Any] = _s.get("addon_cards", {})
 # Categories retired from future auto-categorization (historical rows stay intact).
-RETIRED_CATEGORIES: list[str] = list(_s.get("retired_categories", []))
+RETIRED_CATEGORIES: list[str] = _parse_str_list(
+    _s.get("retired_categories"), "retired_categories"
+)

@@ -199,8 +199,20 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
     """Retired categories must never be emitted by exact history, rules,
     fuzzy lookup, LLM cache, or fresh LLM classification — while active
     categories for the same payee still work."""
-    from src.category_index import CategoryIndex
-    from src.llm_categorizer import LLMCategorizer
+    from src.category_index import CategoryIndex, normalize_retired_categories
+    from src.llm_categorizer import LLMCategorizer, _cache_key
+    from src.settings import _parse_str_list
+
+    assert _parse_str_list(None, "retired_categories") == []
+    assert _parse_str_list("Income:Mini's Kitchen", "retired_categories") == [
+        "Income:Mini's Kitchen"
+    ]
+    assert _parse_str_list(["A", None, "  ", "B"], "retired_categories") == ["A", "B"]
+    assert _parse_str_list(123, "retired_categories") == []
+    assert normalize_retired_categories("Income:Mini's Kitchen") == {
+        "income:mini's kitchen"
+    }
+    assert normalize_retired_categories(None) == set()
 
     matchers = tmp_path / "matchers.json"
     matchers.write_text(
@@ -220,16 +232,10 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
         )
     )
 
+    stale_desc = "UPI/P2A/133141727427/S HARSHIT/HDFC/UPI/"
+    stale_key = _cache_key(stale_desc, 750)
     cache = tmp_path / "llm_cache.json"
-    cache.write_text(
-        json.dumps({"upi/p2a/#/s harshit/hdfc/upi|CREDIT": "Income:Mini's Kitchen"})
-    )
-    mock_complete = mocker.patch(
-        "src.llm_categorizer.llm_client.complete_text",
-        return_value=('[{"i": 0, "category": "Income:WOU"}]', {}),
-    )
-    llm = LLMCategorizer(cache_file=str(cache), enabled=True)
-    llm._client_ready = True
+    cache.write_text(json.dumps({stale_key: "Income:Mini's Kitchen"}))
 
     history = [
         # Retired rows heavily outnumber the active row for a mixed payee
@@ -246,10 +252,10 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
             "amount": 500,
             "category": "Income:WOU",
         },
-        # Retired-only rows that would otherwise trigger fuzzy match
+        # Retired-only rows that trigger fuzzy match when not retired
         *[
             {
-                "description": f"UPI/P2A/{i}/OLD KITCHEN CUSTOMER/UPI",
+                "description": f"OLD KITCHEN SPECIALTY CATERING ORDER {i}",
                 "amount": 750,
                 "category": "Income:Mini's Kitchen",
             }
@@ -257,49 +263,88 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
         ],
     ]
 
-    c = Categorizer(
+    # Sanity baseline: without retired_categories, fuzzy candidate hits Mini's Kitchen.
+    fuzzy_desc = "OLD KITCHEN SPECIALTY CATERING DELIVERY"
+    unfiltered_idx = CategoryIndex().build(history)
+    base_cat, _base_conf, base_src = unfiltered_idx.lookup(fuzzy_desc, 750)
+    assert (base_cat, base_src) == ("Income:Mini's Kitchen", "fuzzy")
+
+    # Cache-only mode: stale retired cache hit must NOT be served; fuzzy and
+    # retired-rule candidates must also stay Uncategorized through categorize().
+    llm_cache_only = LLMCategorizer(cache_file=str(cache), enabled=False)
+    c_offline = Categorizer(
         matchers_file=str(matchers),
-        llm=llm,
+        llm=llm_cache_only,
         retired_categories=["Income:Mini's Kitchen"],
     )
-    c.build_index(history)
+    c_offline.build_index(history)
 
-    assert "Income:Mini's Kitchen" not in c.allowed_categories
-    assert "Income:WOU" in c.allowed_categories
-    assert "Income:Mini's Kitchen" not in c.examples
+    assert "Income:Mini's Kitchen" not in c_offline.allowed_categories
+    assert "Income:WOU" in c_offline.allowed_categories
+    assert "Income:Mini's Kitchen" not in c_offline.examples
+    assert c_offline.index is not None
+    assert c_offline.index.lookup(fuzzy_desc, 750) == (None, 0.0, None)
 
-    # 1. Mixed payee skips retired majority and hits active Income:WOU exact.
     mixed = {
         "description": "UPI/P2A/999/MIXED PAYEE/HDFC/UPI",
         "amount": 500,
         "account": "bank-axis-mini",
     }
-    # 2. Rule targeting retired category is skipped.
     rule_hit = {
         "description": "kitchen order #42",
         "amount": 750,
         "account": "bank-axis-mini",
     }
-    # 3. Stale LLM cache hit for retired category is ignored and reclassified.
-    stale_cache = {
-        "description": "UPI/P2A/133141727427/S HARSHIT/HDFC/UPI/",
+    fuzzy_hit = {
+        "description": fuzzy_desc,
         "amount": 750,
         "account": "bank-axis-mini",
     }
-    c.categorize([mixed, stale_cache])
+    stale_offline = {
+        "description": stale_desc,
+        "amount": 750,
+        "account": "bank-axis-mini",
+    }
+    c_offline.categorize([mixed, rule_hit, fuzzy_hit, stale_offline])
     assert mixed["category"] == "Income:WOU"
-    assert stale_cache["category"] == "Income:WOU"
+    assert rule_hit["category"] == "Uncategorized"
+    assert fuzzy_hit["category"] == "Uncategorized"
+    assert stale_offline["category"] == "Uncategorized"
+
+    # Live LLM mode: stale retired cache entry is bypassed, reclassified, and overwritten.
+    mock_complete = mocker.patch(
+        "src.llm_categorizer.llm_client.complete_text",
+        return_value=('[{"i": 0, "category": "Income:WOU"}]', {}),
+    )
+    llm_live = LLMCategorizer(cache_file=str(cache), enabled=True)
+    llm_live._client_ready = True
+    c_live = Categorizer(
+        matchers_file=str(matchers),
+        llm=llm_live,
+        retired_categories=["Income:Mini's Kitchen"],
+    )
+    c_live.build_index(history)
+
+    stale_live = {
+        "description": stale_desc,
+        "amount": 750,
+        "account": "bank-axis-mini",
+    }
+    c_live.categorize([stale_live])
+    assert stale_live["category"] == "Income:WOU"
     mock_complete.assert_called_once()
     assert "Mini's Kitchen" not in mock_complete.call_args.kwargs["system"]
+    assert json.loads(cache.read_text())[stale_key] == "Income:WOU"
 
-    # Rule targeting retired category must not match.
-    assert c._match_rules(rule_hit, is_debit=False) is None
+    # CategoryIndex.add() refuses retired categories, and a pre-built index or
+    # stub LLM returning a retired category cannot leak through categorize().
+    assert c_live.index is not None
+    c_live.index.add("FRESH KITCHEN PAYEE", 500, "Income:Mini's Kitchen")
+    assert c_live.index.lookup("FRESH KITCHEN PAYEE", 500) == (None, 0.0, None)
 
-    # CategoryIndex.add() refuses retired categories, and a pre-built index
-    # containing a retired category cannot leak through Categorizer.categorize().
-    assert c.index is not None
-    c.index.add("FRESH KITCHEN PAYEE", 500, "Income:Mini's Kitchen")
-    assert c.index.lookup("FRESH KITCHEN PAYEE", 500) == (None, 0.0, None)
+    class _StubRetiredLLM:
+        def classify(self, txns, allowed, examples=None):
+            return {i: ("Income:Mini's Kitchen", "llm") for i in range(len(txns))}
 
     prebuilt = CategoryIndex().build(
         [
@@ -313,6 +358,7 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
     c_prebuilt = Categorizer(
         matchers_file=str(matchers),
         index=prebuilt,
+        llm=_StubRetiredLLM(),  # type: ignore[arg-type]
         retired_categories=["income:mini's kitchen"],
     )
     t_pre = {"description": "PREBUILT RETIRED", "amount": 300, "account": "b"}
