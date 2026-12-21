@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import re
 from collections.abc import Iterable
 from typing import Any, Hashable, Optional
@@ -62,7 +63,7 @@ _GLUED_NOISE_RE = re.compile(
     r"(?:smartbuy|bangalore|bengaluru|mumbai|delhi|gurgaon|chennai|hyderabad|kochi|pune|noida|kolkata)",
     re.IGNORECASE,
 )
-_VPA_HANDLE_RE = re.compile(r"\S*@\S*")
+_VPA_HANDLE_RE = re.compile(r"[^\s/-]*@[^\s/-]*")
 _IFSC_CODE_RE = re.compile(r"\b[a-z]{4}0[a-z0-9]{6}\b", re.IGNORECASE)
 _STRUCTURED_NEFT_IMPS_RE = re.compile(
     r"^\s*(?:neft|imps)\s+(?:cr|dr)\s*[-/]\s*[a-z]{4}0[a-z0-9]{6}\s*[-/]\s*([^-/]+)",
@@ -221,7 +222,7 @@ def _is_eligible_refund_source_category(category: str, retired: set[str]) -> boo
 
 def _refund_merchant_signature(desc: Any) -> tuple[str, set[str]]:
     """Return (compact_alpha_key, distinctive_tokens) for refund-to-debit matching."""
-    s = str(desc or "").lower()
+    s = _clean_remark_str(desc).lower()
     s = _TRAILING_REF_RE.sub("", s)
     s = _LEADING_EMI_RE.sub("", s)
     m_neft = _STRUCTURED_NEFT_IMPS_RE.match(s)
@@ -368,13 +369,14 @@ class Categorizer:
             t
             for t in historical_txns
             if not is_reimbursable_addon_row(t, self.addon_cards)
-            and str(t.get("category") or "").strip().lower()
+            and _clean_remark_str(t.get("category")).lower()
             not in self.retired_categories
         ]
 
         def _is_auto_refund_credit(txn: dict[Hashable, Any]) -> bool:
             try:
-                is_credit = float(txn.get("amount", 0.0) or 0.0) > 0
+                raw_amt = float(txn.get("amount", 0.0))
+                is_credit = not math.isnan(raw_amt) and raw_amt > 0
             except (TypeError, ValueError):
                 return False
             return (
@@ -382,7 +384,13 @@ class Categorizer:
                 and REFUND_MATCH_PREFIX in _clean_remark_str(txn.get("remarks")).lower()
             )
 
-        index_txns = [t for t in filtered_txns if not _is_auto_refund_credit(t)]
+        clean_history = [
+            t
+            for t in filtered_txns
+            if _clean_remark_str(t.get("category"))
+            and _clean_remark_str(t.get("description"))
+        ]
+        index_txns = [t for t in clean_history if not _is_auto_refund_credit(t)]
         self.index = CategoryIndex().build(
             index_txns, retired_categories=self.retired_categories
         )
@@ -394,20 +402,20 @@ class Categorizer:
 
         cats: set[str] = set()
         for txn in filtered_txns:
-            c = txn.get("category")
+            c = _clean_remark_str(txn.get("category"))
             if c and c != DEFAULT_CATEGORY:
-                cats.add(str(c))
+                cats.add(c)
         for m in self.matchers:
-            c = m.get("category")
+            m_cat = _clean_remark_str(m.get("category"))
             if (
-                c
-                and c != DEFAULT_CATEGORY
-                and str(c).strip().lower() not in self.retired_categories
+                m_cat
+                and m_cat != DEFAULT_CATEGORY
+                and m_cat.lower() not in self.retired_categories
             ):
-                cats.add(str(c))
+                cats.add(m_cat)
         self.allowed_categories = sorted(cats)
         self.examples = LLMCategorizer.build_examples(
-            filtered_txns, self.allowed_categories
+            clean_history, self.allowed_categories
         )
 
         if enable_llm and self.llm is None:
@@ -487,21 +495,21 @@ class Categorizer:
             amt = float(txn.get("amount", 0.0))
         except (TypeError, ValueError):
             return None
-        if amt >= 0:
+        if math.isnan(amt) or amt >= 0:
             return None
-        cat = str(txn.get("category") or "").strip()
+        cat = _clean_remark_str(txn.get("category"))
         if not _is_eligible_refund_source_category(cat, self.retired_categories):
             return None
         dt = _to_date(txn.get("date"))
         if dt is None:
             return None
-        desc = str(txn.get("description") or "")
+        desc = _clean_remark_str(txn.get("description"))
         compact_key, tokens = _refund_merchant_signature(desc)
         return {
             "date": dt,
             "amount": amt,
             "abs_amount": abs(amt),
-            "account": str(txn.get("account") or "").strip().lower(),
+            "account": _clean_remark_str(txn.get("account")).lower(),
             "description": desc,
             "category": cat,
             "compact_key": compact_key,
@@ -518,7 +526,7 @@ class Categorizer:
         credit_mag = float(txn["amount"])
         if credit_mag <= 0:
             return None
-        desc = str(txn.get("description") or "")
+        desc = _clean_remark_str(txn.get("description"))
         desc_low = desc.lower()
         if is_card_bill_payment_or_cashback(desc, credit_mag):
             return None
@@ -526,7 +534,7 @@ class Categorizer:
         lookback_days = int(self.guards["refund_lookback_days"])
         exact_days = int(self.guards["refund_exact_amount_days"])
         tol = float(self.guards["refund_amount_tolerance"])
-        credit_acct = str(txn.get("account") or "").strip().lower()
+        credit_acct = _clean_remark_str(txn.get("account")).lower()
         has_refund_cue = bool(_REFUND_CUE_RE.search(desc))
         is_cc_credit = credit_acct.startswith("cc-")
 
@@ -626,9 +634,9 @@ class Categorizer:
             src = txn_sources.get(i, "")
             if src in ("addon", "addon_repay"):
                 continue
-            cat = str(txn.get("category") or "").strip()
+            cat = _clean_remark_str(txn.get("category"))
             cat_low = cat.lower()
-            desc_low = str(txn.get("description") or "").lower()
+            desc_low = _clean_remark_str(txn.get("description")).lower()
             amt = float(txn["amount"])
             abs_amt = abs(amt)
             is_debit = amt < 0
@@ -766,7 +774,7 @@ class Categorizer:
             lk_cat, _conf, lk_src = (None, 0.0, None)
             if self.index is not None:
                 lk_cat, _conf, lk_src = self.index.lookup(
-                    txn.get("description"), txn["amount"]
+                    _clean_remark_str(txn.get("description")), txn["amount"]
                 )
                 if lk_cat and str(lk_cat).strip().lower() in self.retired_categories:
                     lk_cat, lk_src = None, None
@@ -817,7 +825,7 @@ class Categorizer:
             lk_cat, _conf, lk_src = (None, 0.0, None)
             if self.index is not None:
                 lk_cat, _conf, lk_src = self.index.lookup(
-                    txn.get("description"), txn["amount"]
+                    _clean_remark_str(txn.get("description")), txn["amount"]
                 )
                 if lk_cat and str(lk_cat).strip().lower() in self.retired_categories:
                     lk_cat, lk_src = None, None

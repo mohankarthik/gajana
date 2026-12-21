@@ -229,3 +229,26 @@ def test_parse_money_currency_and_corrupt_state_refused(tmp_path):
         store.list_open()
     # Original corrupt file left untouched.
     assert corrupt.read_text(encoding="utf-8") == "{not valid json"
+
+
+def test_triage_handles_pd_na_fields(tmp_path):
+    """pd.NA in description/account/category/remarks cells must not raise TypeError."""
+    import pandas as pd
+
+    txn = {
+        "date": datetime.date(2026, 8, 5),
+        "description": pd.NA,
+        "amount": 6000.0,
+        "category": pd.NA,
+        "account": pd.NA,
+        "remarks": "REVIEW: high-value credit",
+    }
+    fp = txn_fingerprint("bank", txn, occurrence=1)
+    assert len(fp) == 16
+
+    store = TriageStore(str(tmp_path / "triage.json"))
+    added = store.register_candidates({"bank": [txn], "cc": []})
+    assert len(added) == 1
+    assert added[0]["description"] == ""
+    assert added[0]["account"] == ""
+    assert added[0]["category"] == "Uncategorized"

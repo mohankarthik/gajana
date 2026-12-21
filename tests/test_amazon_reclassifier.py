@@ -920,3 +920,108 @@ def test_reclassifier_cross_category_overflow_bank_upi_and_standalone_gift_card(
     sum_cr = sum(float(r[3]) for r in cash_rows if r[3])
     assert round(sum_dr, 2) == 2500.0
     assert abs(sum_dr - sum_cr) < 1e-6
+
+
+def test_reclassifier_handles_blank_pd_na_category_cells(tmp_path):
+    """Blank Category/Account cells become pd.NA in TransactionProcessor; ensure no
+    TypeError and that blank-category Amazon retail debits enter overflow_non_hh."""
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-11-16",
+                "AMAZON RETAIL INDIA",
+                "1000.00",
+                "",
+                "",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+        ],
+    )
+    ds.write_transactions_to_log(
+        "bank",
+        [
+            [
+                "2026-11-17",
+                "AMAZON PAY",
+                "500.00",
+                "",
+                "",
+                "",
+                "",
+            ],
+        ],
+    )
+    msgs = [
+        {
+            "id": "m-na",
+            "internalDate": "1794681000000",  # 2026-11-15 IST
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Baby"},
+                ],
+                "plain_text": (
+                    "Order #\n405-3333333-4444444\n"
+                    "* Aveeno Baby Cream\n  Quantity: 1\n  2500 INR\n"
+                ),
+            },
+        },
+    ]
+    fixture = tmp_path / "msgs.json"
+    fixture.write_text(json.dumps(msgs), encoding="utf-8")
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    report = AmazonReclassifier(ds, classifier=clf, fixture_path=str(fixture)).run(
+        "2026-11", dry_run=True
+    )
+    # 2500 Gmail Baby minus (1000 + 500) blank-category Amazon overflow = 1000.
+    assert report.net_moves == {"Expense:Baby": 1000.0}
+
+
+def test_parse_unpadded_malformed_b64_whitespace_plain_and_comma_price():
+    """Unpadded RFC 4648 base64url decodes cleanly; malformed b64 returns empty;
+    whitespace-only text/plain falls back to text/html; ', INR' does not raise."""
+    body = (
+        "Order #\n405-1234567-9999999\n"
+        "* Bad Price Line\n  Quantity: 1\n  , INR\n"
+        "* Aveeno Baby Lotion\n  Quantity: 1\n  499 INR\n"
+        "Total\n, INR\n"
+    )
+    unpadded = _b64(body).rstrip("=")
+    assert len(unpadded) % 4 != 0
+    msg_unpadded = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: Aveeno Baby Lotion"},
+                {"name": "Date", "value": "Tue, 10 Nov 2026 05:38:07 +0000"},
+            ],
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": _b64("   \n  ")}},
+                {
+                    "mimeType": "text/html",
+                    "body": {"data": unpadded},
+                },
+            ],
+        }
+    }
+    items = parse_amazon_email(msg_unpadded)
+    assert len(items) == 1
+    assert items[0].item_name == "Aveeno Baby Lotion"
+    assert items[0].unit_price == 499.0
+    assert items[0].order_total is None
+
+    msg_bad_b64 = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: Broken"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": "%%%not-valid-base64%%%"},
+        }
+    }
+    assert parse_amazon_email(msg_bad_b64) == []

@@ -1381,3 +1381,126 @@ def test_refund_matcher_rejects_stopword_and_noise_only_credits(mock_matchers_fi
             assert REVIEW_REMARK in str(t.get("remarks") or "")
     assert txns[1]["category"] == "Reversal"
     assert HIGH_VALUE_CREDIT_REMARK in str(txns[1].get("remarks") or "")
+
+
+def test_refund_matcher_dash_and_slash_delimited_upi_narrations(mock_matchers_file):
+    """Token-local VPA stripping preserves merchant tokens in dash- and
+    slash-delimited UPI debits and refunds (including exact >= 5k without false REVIEW).
+    """
+    from datetime import datetime
+
+    from src.categorizer import HIGH_VALUE_CREDIT_REMARK, REFUND_MATCH_PREFIX
+
+    write_matchers(
+        mock_matchers_file,
+        [
+            {
+                "category": "Reversal",
+                "debit": False,
+                "use_regex": True,
+                "description": [r"\brefund", r"\bupiret-"],
+            }
+        ],
+    )
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            {
+                "date": datetime(2026, 7, 1),
+                "description": "UPI-SWIGGY-swiggy@okhdfcbank-HDFC0000123-ORDER",
+                "amount": -1200.0,
+                "category": "Expense:Dining",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 7, 2),
+                "description": "UPI/P2M/123456/ZOMATO/zomato@icici/ORDER",
+                "amount": -950.0,
+                "category": "Expense:Dining",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 7, 3),
+                "description": "UPI-APOLLO-apollo@okaxis-AXIS0000123-ORDER",
+                "amount": -6500.0,
+                "category": "Expense:Medical",
+                "account": "bank-hdfc-karti",
+            },
+        ]
+    )
+    txns = [
+        # Dash-delimited partial UPI refund
+        {
+            "date": datetime(2026, 7, 5),
+            "description": "UPIRET-123456-SWIGGY-swiggy@okhdfcbank-REFUND",
+            "amount": 400.0,
+            "account": "bank-hdfc-karti",
+        },
+        # Slash-delimited partial UPI refund
+        {
+            "date": datetime(2026, 7, 6),
+            "description": "UPI/P2M/654321/ZOMATO/zomato@icici/REFUND",
+            "amount": 300.0,
+            "account": "bank-hdfc-karti",
+        },
+        # Exact >= 5k UPI refund must match via merchant (refund_match), NOT Step 3
+        {
+            "date": datetime(2026, 7, 7),
+            "description": "UPIRET-999999-APOLLO-apollo@okaxis-REFUND",
+            "amount": 6500.0,
+            "account": "bank-hdfc-karti",
+        },
+    ]
+    cat.categorize(txns)
+    assert txns[0]["category"] == "Expense:Dining"
+    assert txns[0]["remarks"] == f"{REFUND_MATCH_PREFIX}2026-07-01"
+    assert txns[1]["category"] == "Expense:Dining"
+    assert txns[1]["remarks"] == f"{REFUND_MATCH_PREFIX}2026-07-02"
+    assert txns[2]["category"] == "Expense:Medical"
+    assert txns[2]["remarks"] == f"{REFUND_MATCH_PREFIX}2026-07-03"
+    assert HIGH_VALUE_CREDIT_REMARK not in txns[2]["remarks"]
+
+
+def test_categorizer_handles_pd_na_fields(mock_matchers_file):
+    """pd.NA in category/description/account cells must not raise TypeError."""
+    from datetime import datetime
+
+    import pandas as pd
+
+    write_matchers(
+        mock_matchers_file,
+        [{"category": "Expense:Dining", "debit": True, "description": ["swiggy"]}],
+    )
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            {
+                "date": datetime(2026, 7, 1),
+                "description": pd.NA,
+                "amount": -200.0,
+                "category": pd.NA,
+                "account": pd.NA,
+                "remarks": pd.NA,
+            },
+            {
+                "date": datetime(2026, 7, 2),
+                "description": "SWIGGY",
+                "amount": -300.0,
+                "category": "Expense:Dining",
+                "account": pd.NA,
+                "remarks": pd.NA,
+            },
+        ]
+    )
+    txns = [
+        {
+            "date": datetime(2026, 7, 5),
+            "description": pd.NA,
+            "amount": 6000.0,
+            "account": pd.NA,
+            "remarks": pd.NA,
+        }
+    ]
+    cat.categorize(txns)
+    assert txns[0]["category"] == DEFAULT_CATEGORY
+    assert "REVIEW:" in str(txns[0].get("remarks") or "")

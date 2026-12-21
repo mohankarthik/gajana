@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from plugins.amazon_reclassifier.gmail_orders import (
     load_emails_from_fixture,
     month_bounds,
 )
+from src.addon_tracker import _clean_remark_str as _clean_cell
 from src.addon_tracker import is_reimbursable_addon_row
 from src.constants import DEFAULT_CATEGORY
 from src.google_data_source import _normalize_date_str
@@ -62,16 +64,25 @@ def _existing_month_marker(cash_rows: list[list[Any]], ym: str) -> bool:
     return False
 
 
+def _safe_amount(val: Any) -> float:
+    """Convert a ledger amount cell (including None/pd.NA/NaN) to float safely."""
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if math.isnan(out) else out
+
+
 def _is_amazon_ledger_row(txn: dict[Any, Any]) -> bool:
-    desc_low = str(txn.get("description") or "").lower()
+    desc_low = _clean_cell(txn.get("description")).lower()
     if "amazon" not in desc_low and "amzn" not in desc_low:
         return False
     if "amazon pay credit car" in desc_low:
         return False
-    amt = float(txn.get("amount", 0.0) or 0.0)
+    amt = _safe_amount(txn.get("amount", 0.0))
     if amt > 0 and is_card_bill_payment_or_cashback(desc_low, amt):
         return False
-    cat_low = str(txn.get("category") or "").strip().lower()
+    cat_low = _clean_cell(txn.get("category")).lower()
     if cat_low.startswith("transfer") or cat_low == "reversal":
         return False
     if is_reimbursable_addon_row(txn):
@@ -83,7 +94,7 @@ _is_amazon_cc_row = _is_amazon_ledger_row
 
 
 def _is_standalone_amazon_txn(desc: Any) -> bool:
-    return bool(_STANDALONE_AMAZON_RE.search(str(desc or "")))
+    return bool(_STANDALONE_AMAZON_RE.search(_clean_cell(desc)))
 
 
 def _parse_triage_split_marker(remarks: str) -> Optional[tuple[str, str]]:
@@ -152,13 +163,13 @@ class AmazonReclassifier:
         non_hh_ledger = [
             t
             for t in ledger_window_txns
-            if str(t.get("category") or "").strip()
+            if _clean_cell(t.get("category"))
             not in ("", DEFAULT_CATEGORY, SOURCE_CATEGORY)
         ]
         uncat_ledger = [
             t
             for t in ledger_window_txns
-            if str(t.get("category") or "").strip() in ("", DEFAULT_CATEGORY)
+            if _clean_cell(t.get("category")) in ("", DEFAULT_CATEGORY)
         ]
 
         # Build order totals from active items.
@@ -183,8 +194,8 @@ class AmazonReclassifier:
         unmatched_non_hh: list[dict[Any, Any]] = []
 
         for txn in non_hh_ledger:
-            amt = float(txn.get("amount", 0.0) or 0.0)
-            cat = str(txn.get("category") or "").strip()
+            amt = _safe_amount(txn.get("amount", 0.0))
+            cat = _clean_cell(txn.get("category"))
             if amt >= 0:
                 unmatched_non_hh.append(txn)
                 continue
@@ -217,8 +228,8 @@ class AmazonReclassifier:
         for txn in unmatched_non_hh:
             if txn["date"].strftime("%Y-%m") != ym:
                 continue
-            cat = str(txn.get("category") or "").strip()
-            by_cat_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+            cat = _clean_cell(txn.get("category"))
+            by_cat_raw[cat] += -_safe_amount(txn.get("amount", 0.0))
         already_booked = {
             cat: round(val, 2) for cat, val in by_cat_raw.items() if val > 0
         }
@@ -256,11 +267,11 @@ class AmazonReclassifier:
             if txn["date"].strftime("%Y-%m") != ym:
                 continue
             if _is_standalone_amazon_txn(txn.get("description")):
-                cat = str(txn.get("category") or "").strip()
-                standalone_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+                cat = _clean_cell(txn.get("category"))
+                standalone_raw[cat] += -_safe_amount(txn.get("amount", 0.0))
                 continue
-            cat = str(txn.get("category") or "").strip() or DEFAULT_CATEGORY
-            retail_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+            cat = _clean_cell(txn.get("category")) or DEFAULT_CATEGORY
+            retail_raw[cat] += -_safe_amount(txn.get("amount", 0.0))
 
         overflow = 0.0
         for cat, val in retail_raw.items():

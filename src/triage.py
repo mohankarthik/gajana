@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -88,14 +89,22 @@ def extract_review_reason(remarks: Any) -> str:
     return ""
 
 
+def _safe_amount(val: Any) -> float:
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if math.isnan(out) else out
+
+
 def txn_fingerprint(
     sheet: str, txn: Mapping[Hashable, Any], occurrence: int = 1
 ) -> str:
     """Stable per-transaction fingerprint used to deduplicate triage alerts."""
     date_iso = _to_date_iso(txn.get("date"))
-    amt = float(txn.get("amount", 0.0) or 0.0)
-    account = str(txn.get("account") or "").strip().lower()
-    desc_norm = re.sub(r"\s+", " ", str(txn.get("description") or "").strip().lower())
+    amt = _safe_amount(txn.get("amount", 0.0))
+    account = _clean_remark_str(txn.get("account")).lower()
+    desc_norm = re.sub(r"\s+", " ", _clean_remark_str(txn.get("description")).lower())
     raw = f"{sheet}|{account}|{date_iso}|{amt:.2f}|{desc_norm}|{occurrence}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -276,10 +285,11 @@ class TriageStore:
                         "fingerprint": fp,
                         "sheet": sheet,
                         "date": _to_date_iso(txn.get("date")),
-                        "description": str(txn.get("description") or "").strip(),
-                        "amount": round(float(txn.get("amount", 0.0) or 0.0), 2),
-                        "category": str(txn.get("category") or "Uncategorized"),
-                        "account": str(txn.get("account") or "").strip(),
+                        "description": _clean_remark_str(txn.get("description")),
+                        "amount": round(_safe_amount(txn.get("amount", 0.0)), 2),
+                        "category": _clean_remark_str(txn.get("category"))
+                        or "Uncategorized",
+                        "account": _clean_remark_str(txn.get("account")),
                         "remarks": _clean_remark_str(txn.get("remarks")),
                         "reason": extract_review_reason(txn.get("remarks")),
                         "status": "open",

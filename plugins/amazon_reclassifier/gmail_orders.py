@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import calendar
 import datetime
 import email.utils
@@ -25,12 +26,12 @@ _ORDER_ID_URL_RE = re.compile(r"orderID=(\d{3}-\d{7}-\d{7})", re.IGNORECASE)
 _ORDER_SECTION_SPLIT_RE = re.compile(r"(?im)^[ \t]*Order\s*#[ \t]*$")
 _ITEM_RE = re.compile(
     r"^[ \t]*\*\s+([^\r\n]+?)(?:\r?\n\s*){1,2}Quantity:\s*(\d+)(?:\r?\n\s*){1,2}"
-    r"(?:([\d,]+(?:\.\d+)?)\s*INR|(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?))",
+    r"(?:(\d[\d,]*(?:\.\d+)?)\s*INR|(?:Rs\.?|₹)\s*(\d[\d,]*(?:\.\d+)?))",
     re.MULTILINE | re.IGNORECASE,
 )
 _ORDER_TOTAL_RE = re.compile(
     r"^[ \t]*Total(?:\r?\n\s*){1,2}"
-    r"(?:([\d,]+(?:\.\d+)?)\s*INR|(?:Rs\.?|₹)\s*([\d,]+(?:\.\d+)?))",
+    r"(?:(\d[\d,]*(?:\.\d+)?)\s*INR|(?:Rs\.?|₹)\s*(\d[\d,]*(?:\.\d+)?))",
     re.MULTILINE | re.IGNORECASE,
 )
 _FRESH_MARKER_RE = re.compile(
@@ -129,6 +130,20 @@ def _extract_headers(msg: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _decode_b64url(data: str) -> str:
+    cleaned = "".join(data.split())
+    if not cleaned:
+        return ""
+    padded = cleaned + ("=" * (-len(cleaned) % 4))
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode(
+            "utf-8", errors="replace"
+        )
+    except (binascii.Error, ValueError) as e:
+        logger.warning(f"Skipping undecodable base64url email body part: {e}")
+        return ""
+
+
 def _extract_body_text(payload: dict[str, Any]) -> str:
     """Extract text/plain recursively, falling back to stripped text/html."""
     if isinstance(payload.get("plain_text"), str):
@@ -139,9 +154,7 @@ def _extract_body_text(payload: dict[str, Any]) -> str:
         body = node.get("body", {})
         data = body.get("data") if isinstance(body, dict) else None
         if mt == wanted and isinstance(data, str) and data:
-            return base64.urlsafe_b64decode(data.encode("utf-8")).decode(
-                "utf-8", errors="replace"
-            )
+            return _decode_b64url(data)
         for part in node.get("parts", []) or []:
             if isinstance(part, dict):
                 found = _find_mime(part, wanted)
@@ -150,7 +163,7 @@ def _extract_body_text(payload: dict[str, Any]) -> str:
         return ""
 
     plain = _find_mime(payload, "text/plain")
-    if plain:
+    if plain.strip():
         return plain
     raw_html = _find_mime(payload, "text/html")
     if raw_html:
