@@ -255,12 +255,12 @@ def _merchants_match(sig_a: tuple[str, set[str]], sig_b: tuple[str, set[str]]) -
             compact_a in compact_b or compact_b in compact_a
         ):
             return True
-    shared = tokens_a & tokens_b
+    shared = {t for t in (tokens_a & tokens_b) if t not in _GENERIC_MERCHANT_WORDS}
     if len(shared) >= 2:
         return True
     if len(shared) == 1:
         tok = next(iter(shared))
-        if len(tok) >= 6 and tok not in _GENERIC_MERCHANT_WORDS:
+        if len(tok) >= 6:
             return True
     return False
 
@@ -563,7 +563,9 @@ class Categorizer:
             d for d in merch_hits if abs(d["abs_amount"] - credit_mag) <= tol
         ]
         if exact_merch:
-            same_acct = [d for d in exact_merch if d["account"] == credit_acct]
+            same_acct = [
+                d for d in exact_merch if credit_acct and d["account"] == credit_acct
+            ]
             chosen = same_acct if same_acct else exact_merch
             cats = {d["category"] for d in chosen}
             if len(cats) == 1:
@@ -579,7 +581,11 @@ class Categorizer:
                 d for d in merch_hits if credit_mag <= d["abs_amount"] + tol
             ]
             if partial_merch:
-                same_acct = [d for d in partial_merch if d["account"] == credit_acct]
+                same_acct = [
+                    d
+                    for d in partial_merch
+                    if credit_acct and d["account"] == credit_acct
+                ]
                 chosen = same_acct if same_acct else partial_merch
                 cats = {d["category"] for d in chosen}
                 if len(cats) == 1:
@@ -594,7 +600,7 @@ class Categorizer:
                 return None
 
         # Step 3: Exact-amount fallback (±tol) within exact_days on the same account.
-        if is_cc_credit or has_refund_cue:
+        if credit_acct and (is_cc_credit or has_refund_cue):
             same_acct_exact = [
                 d
                 for d in window

@@ -1504,3 +1504,59 @@ def test_categorizer_handles_pd_na_fields(mock_matchers_file):
     cat.categorize(txns)
     assert txns[0]["category"] == DEFAULT_CATEGORY
     assert "REVIEW:" in str(txns[0].get("remarks") or "")
+
+
+def test_refund_matcher_rejects_two_generic_tokens_and_blank_account_step3(
+    mock_matchers_file,
+):
+    """Two unrelated merchants sharing only generic words ('hotel', 'resort') must
+    not match, and blank-account credits must not Step-3 amount-match blank debits."""
+    from datetime import datetime
+
+    write_matchers(
+        mock_matchers_file,
+        [
+            {
+                "category": "Reversal",
+                "debit": False,
+                "use_regex": True,
+                "description": [r"\brefund"],
+            }
+        ],
+    )
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            {
+                "date": datetime(2026, 7, 1),
+                "description": "GRAND HOTEL RESORT",
+                "amount": -8000.0,
+                "category": "Vacation:Lodging",
+                "account": "cc-hdfc-infiniametal",
+            },
+            {
+                "date": datetime(2026, 7, 2),
+                "description": "MYSTERY VENDOR A",
+                "amount": -1500.0,
+                "category": "Expense:Gifts",
+                "account": "",
+            },
+        ]
+    )
+    txns = [
+        {
+            "date": datetime(2026, 7, 5),
+            "description": "PALACE HOTEL RESORT refund",
+            "amount": 3000.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 7, 6),
+            "description": "UNRELATED REFUND",
+            "amount": 1500.0,
+            "account": "",
+        },
+    ]
+    cat.categorize(txns)
+    assert txns[0]["category"] == "Reversal"
+    assert txns[1]["category"] == "Reversal"

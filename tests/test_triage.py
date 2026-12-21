@@ -221,6 +221,9 @@ def test_parse_money_currency_and_corrupt_state_refused(tmp_path):
     assert parse_money("$200.00 Dr") == -200.0
     assert parse_money("(1,000.00)") == -1000.0
     assert parse_money("bad") == 0.0
+    assert parse_money("nan") == 0.0
+    assert parse_money("inf") == 0.0
+    assert parse_money(float("nan")) == 0.0
 
     corrupt = tmp_path / "pending_triage.json"
     corrupt.write_text("{not valid json", encoding="utf-8")

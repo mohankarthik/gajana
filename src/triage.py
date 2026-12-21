@@ -53,9 +53,10 @@ def parse_money(val: Any) -> float:
     elif s.lower().endswith(" dr"):
         s = "-" + s[:-3].strip()
     try:
-        return float(s)
+        out = float(s)
     except ValueError:
         return 0.0
+    return out if math.isfinite(out) else 0.0
 
 
 _parse_money = parse_money
@@ -94,7 +95,7 @@ def _safe_amount(val: Any) -> float:
         out = float(val)
     except (TypeError, ValueError):
         return 0.0
-    return 0.0 if math.isnan(out) else out
+    return out if math.isfinite(out) else 0.0
 
 
 def txn_fingerprint(

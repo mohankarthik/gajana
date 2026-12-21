@@ -1025,3 +1025,92 @@ def test_parse_unpadded_malformed_b64_whitespace_plain_and_comma_price():
         }
     }
     assert parse_amazon_email(msg_bad_b64) == []
+
+
+def test_reclassifier_triage_split_life_event_overflow_and_direct_sheets_append(
+    tmp_path,
+):
+    """Household-anchored /split into a non-classifier category (Life Event) reduces
+    remaining moves via overflow_non_hh, and _append_cash_rows bypasses @retry_on_gcp_error.
+    """
+    from src.google_data_source import GoogleDataSource
+
+    ds = CSVDataSource(str(tmp_path))
+    ds.append_cash_rows(
+        [
+            [
+                "2026-11-20",
+                "Split #15: AMAZON BIG ORDER → Life Event",
+                "3000.00",
+                "",
+                "Life Event",
+                "auto:triage-split:15:deadbeef:Life Event",
+            ],
+            [
+                "2026-11-20",
+                "Split #15 offset (from Expense:Household)",
+                "",
+                "3000.00",
+                "Expense:Household",
+                "auto:triage-split:15:deadbeef:offset",
+            ],
+        ]
+    )
+    msgs = [
+        {
+            "id": "m-le",
+            "internalDate": "1794681000000",  # 2026-11-15 IST
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Clothes & Baby"},
+                ],
+                "plain_text": (
+                    "Order #\n405-4444444-5555555\n"
+                    "* Pistaa's Women Cotton Kurta Set\n  Quantity: 1\n  4000 INR\n"
+                    "* Aveeno Baby Cream\n  Quantity: 1\n  2000 INR\n"
+                ),
+            },
+        },
+    ]
+    fixture = tmp_path / "msgs.json"
+    fixture.write_text(json.dumps(msgs), encoding="utf-8")
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    report = AmazonReclassifier(ds, classifier=clf, fixture_path=str(fixture)).run(
+        "2026-11", dry_run=True
+    )
+    # 6000 Gmail total - 3000 Household-anchored Life Event triage split = 3000 movable (2:1).
+    assert report.net_moves == {"Expense:Clothing": 2000.0, "Expense:Baby": 1000.0}
+
+    appended: list[dict[str, Any]] = []
+
+    class _DirectSheets:
+        def spreadsheets(self):
+            return self
+
+        def values(self):
+            return self
+
+        def append(self, **kwargs):
+            appended.append(kwargs)
+
+            class _R:
+                def execute(self_inner):
+                    return {}
+
+            return _R()
+
+    class _FakeGoogleDS(GoogleDataSource):
+        def __init__(self) -> None:
+            self.sheets_service = _DirectSheets()
+
+        def append_cash_rows(self, rows):
+            raise AssertionError("must bypass @retry_on_gcp_error wrapper")
+
+    rec_g = AmazonReclassifier(_FakeGoogleDS(), classifier=clf)
+    rec_g._append_cash_rows([["2026-11-30", "desc", "10.00", "", "Cat", "m"]])
+    assert len(appended) == 1
+    assert "Cash Transactions" in appended[0]["range"]
+    assert appended[0]["body"]["values"] == [
+        ["2026-11-30", "desc", "10.00", "", "Cat", "m"]
+    ]

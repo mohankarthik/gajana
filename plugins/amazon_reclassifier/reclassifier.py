@@ -22,7 +22,8 @@ from plugins.amazon_reclassifier.gmail_orders import (
 from src.addon_tracker import _clean_remark_str as _clean_cell
 from src.addon_tracker import is_reimbursable_addon_row
 from src.constants import DEFAULT_CATEGORY
-from src.google_data_source import _normalize_date_str
+from src.google_data_source import GoogleDataSource, _normalize_date_str
+from src.settings import CASH_TRANSACTIONS_SHEET_NAME, TRANSACTIONS_SHEET_ID
 from src.transaction_processor import TransactionProcessor
 from src.triage import parse_money
 from src.utils import is_card_bill_payment_or_cashback
@@ -274,21 +275,36 @@ class AmazonReclassifier:
             retail_raw[cat] += -_safe_amount(txn.get("amount", 0.0))
 
         overflow = 0.0
-        for cat, val in retail_raw.items():
-            if val <= 0:
+        for cat in set(retail_raw) | set(triage_by_cat):
+            combined = max(0.0, retail_raw.get(cat, 0.0)) + max(
+                0.0, triage_by_cat.get(cat, 0.0)
+            )
+            if combined <= 0:
                 continue
             if cat == DEFAULT_CATEGORY:
-                overflow += val
+                overflow += combined
                 continue
             standalone_pos = max(0.0, standalone_raw.get(cat, 0.0))
-            avail_for_retail = max(
-                0.0,
-                gmail_totals.get(cat, 0.0)
-                - triage_by_cat.get(cat, 0.0)
-                - standalone_pos,
-            )
-            overflow += max(0.0, val - avail_for_retail)
+            avail = max(0.0, gmail_totals.get(cat, 0.0) - standalone_pos)
+            overflow += max(0.0, combined - avail)
         return round(overflow, 2)
+
+    def _append_cash_rows(self, rows: list[list[Any]]) -> None:
+        if not rows:
+            return
+        # Call sheets_service directly on GoogleDataSource so @retry_on_gcp_error
+        # cannot blindly retry a non-idempotent values().append() after commit.
+        sheets_svc = getattr(self.ds, "sheets_service", None)
+        if isinstance(self.ds, GoogleDataSource) and sheets_svc is not None:
+            sheets_svc.spreadsheets().values().append(
+                spreadsheetId=TRANSACTIONS_SHEET_ID,
+                range=f"'{CASH_TRANSACTIONS_SHEET_NAME}'!B:G",
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": rows},
+            ).execute()
+            return
+        self.ds.append_cash_rows(rows)
 
     @staticmethod
     def _triage_split_amazon_by_cat(
@@ -445,9 +461,10 @@ class AmazonReclassifier:
 
         sum_dr = sum(float(r[2]) for r in rows if r[2] != "")
         sum_cr = sum(float(r[3]) for r in rows if r[3] != "")
-        assert (
-            abs(sum_dr - sum_cr) < 1e-6
-        ), f"Zero-sum violated: debit={sum_dr:.2f}, credit={sum_cr:.2f}"
+        if abs(sum_dr - sum_cr) >= 1e-6:
+            raise RuntimeError(
+                f"Zero-sum violated: debit={sum_dr:.2f}, credit={sum_cr:.2f}"
+            )
 
         report.journal_rows = rows
         if dry_run:
@@ -457,7 +474,7 @@ class AmazonReclassifier:
             )
             return report
 
-        self.ds.append_cash_rows(rows)
+        self._append_cash_rows(rows)
         report.rows_written = len(rows)
         logger.info(
             f"Amazon reclassifier: wrote {len(rows)} zero-sum row(s) for {ym} "
