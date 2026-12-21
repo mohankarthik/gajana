@@ -64,7 +64,7 @@
     "debit": true,
     "use_regex": true,
     "description": [
-      "uber(?!.*eats)",
+      "^(?!.*eats).*uber",
       "\\bola\\b|olacabs",
       "/cab"
     ]

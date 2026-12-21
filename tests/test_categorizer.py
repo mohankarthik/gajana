@@ -439,18 +439,19 @@ def test_local_travel_excludes_kolar_and_uber_eats(mock_matchers_file):
     assert uber_eats[0]["category"] == "Expense:Dining"
     assert uber_eats[1]["category"] == "Expense:Dining"
 
-    # Verify the Local Travel regex itself excludes a standalone 'UBER *EATS'.
+    # Verify the Local Travel regex itself excludes both 'UBER *EATS' and 'UBER *EATSHELP.UBER.'.
     local_travel_rules = [
         m for m in categorizer.matchers if m["category"] == "Expense:Local Travel"
     ]
     write_matchers(mock_matchers_file, local_travel_rules)
     travel_only = Categorizer(matchers_file=mock_matchers_file)
-    assert (
-        travel_only._match_rules(
-            {"description": "UBER *EATS", "account": "cc-hdfc-test"}, is_debit=True
-        )
-        is None
-    )
+    for eats_desc in ("UBER *EATS", "UBER *EATSHELP.UBER."):
+        assert (
+            travel_only._match_rules(
+                {"description": eats_desc, "account": "cc-hdfc-test"}, is_debit=True
+            )
+            is None
+        ), eats_desc
 
     for desc in ("UBER INDIA SYSTEMS PRINOIDA", "OLACABS BANGALORE"):
         txn = [{"description": desc, "amount": -300.0, "account": "cc-hdfc-test"}]
