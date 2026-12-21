@@ -6,7 +6,7 @@ vocabulary and persisted to ``data/llm_category_cache.json`` keyed by
 (normalized-description, sign) so a given merchant is paid for once.
 
 Routes requests through the host LLM gateway Unix socket via ``src.llm_client``
-and ``src.pdf_parser``. Default model family: ``claude``.
+and ``src.pdf_parser``. Default model family: ``any`` (lets the LLM gateway pick an available family).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from src.pdf_parser import _model_to_family, configure_api_keys, has_any_api_key
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "claude"
+DEFAULT_MODEL = "any"
 CACHE_FILE_PATH = "data/llm_category_cache.json"
 BATCH_SIZE = 25
 MAX_FEWSHOT_PER_CAT = 3
@@ -116,7 +116,7 @@ class LLMCategorizer:
             prompt=user,
             system=system,
             tier="fast",
-            family=_model_to_family(self.model),
+            family=_model_to_family(self.model) or "any",
             title="gajana_categorize",
         )
         m = re.search(r"\[.*\]", txt, re.DOTALL)

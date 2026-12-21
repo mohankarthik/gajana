@@ -11,8 +11,8 @@ def _llm(tmp_path, enabled=False):
     return LLMCategorizer(cache_file=str(tmp_path / "cache.json"), enabled=enabled)
 
 
-def test_default_model_is_claude():
-    assert DEFAULT_MODEL == "claude"
+def test_default_model_is_any():
+    assert DEFAULT_MODEL == "any"
 
 
 def test_cache_key_normalizes_desc_and_sign():
@@ -78,8 +78,14 @@ def test_call_llm_parses_fenced_json_and_handles_missing_brackets(tmp_path, mock
     assert llm._client_ready is True
     out = llm._call_llm("sys", "user")
     assert out == {0: "Expense:Dining"}
-    assert mock_complete.call_args.kwargs["family"] == "claude"
+    assert mock_complete.call_args.kwargs["family"] == "any"
     assert mock_complete.call_args.kwargs["title"] == "gajana_categorize"
+
+    pinned = LLMCategorizer(
+        model="claude", cache_file=str(tmp_path / "cache2.json"), enabled=True
+    )
+    pinned._call_llm("sys", "user")
+    assert mock_complete.call_args.kwargs["family"] == "claude"
 
     mock_complete.return_value = ("no json array here", {})
     assert llm._call_llm("sys", "user") == {}
