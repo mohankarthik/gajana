@@ -4,7 +4,7 @@
     "debit": true,
     "use_regex": true,
     "description": [
-      "\\bcar\\b",
+      "(?<!health )\\bcar\\b",
       "fuel",
       "petrol"
     ]
@@ -20,9 +20,26 @@
   },
   {
     "category": "Transfer:Credit Card",
+    "override_history": true,
+    "description": [
+      "exc pyt refund",
+      "credit balance refund"
+    ]
+  },
+  {
+    "category": "Transfer:Credit Card",
     "description": [
       "creditcard payment",
       "amazon pay credit car"
+    ]
+  },
+  {
+    "category": "Expense:Dining",
+    "debit": true,
+    "override_history": true,
+    "description": [
+      "uber *eats",
+      "ubereats"
     ]
   },
   {
@@ -45,9 +62,10 @@
   {
     "category": "Expense:Local Travel",
     "debit": true,
+    "use_regex": true,
     "description": [
-      "uber",
-      "ola",
+      "uber(?!.*eats)",
+      "\\bola\\b|olacabs",
       "/cab"
     ]
   },

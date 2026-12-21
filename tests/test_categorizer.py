@@ -375,3 +375,141 @@ def test_icici_card_bill_is_booked_as_transfer():
             )
             != "Transfer:Credit Card"
         )
+
+
+def test_automobile_car_regex_ignores_truncated_health_car():
+    """Truncated 'HEALTH CAR' must not match Expense:Automobile's car regex."""
+    categorizer = Categorizer(matchers_file="data/matchers.example.json")
+
+    truncated = [
+        {
+            "description": "UPI-EASY HOME HEALTH CAR-8152018533-1@ okbizaxis",
+            "amount": -1500.0,
+            "account": "bank-hdfc-primary",
+        }
+    ]
+    categorizer.categorize(truncated)
+    assert truncated[0]["category"] != "Expense:Automobile"
+
+    for desc in ("HPCL FUEL STATION", "CAR WASH BANGALORE"):
+        txn = [{"description": desc, "amount": -900.0, "account": "bank-hdfc-primary"}]
+        categorizer.categorize(txn)
+        assert txn[0]["category"] == "Expense:Automobile", desc
+
+
+def test_local_travel_excludes_kolar_and_uber_eats(mock_matchers_file):
+    """Word-bounded ola and uber-eats exclusion prevent Local Travel false positives."""
+    categorizer = Categorizer(matchers_file="data/matchers.example.json")
+
+    kolar = [
+        {
+            "description": "RAZ*Kolar Mangoes Kolar",
+            "amount": -800.0,
+            "account": "cc-hdfc-test",
+        }
+    ]
+    categorizer.categorize(kolar)
+    assert kolar[0]["category"] != "Expense:Local Travel"
+
+    # Build Layer-1 history that wrongly classifies Uber Eats as Local Travel to
+    # confirm override_history on Expense:Dining wins.
+    history = [
+        {
+            "description": "UBER *EATSHELP.UBER.",
+            "amount": -450.0,
+            "category": "Expense:Local Travel",
+            "account": "cc-hdfc-test",
+        }
+    ]
+    categorizer.build_index(history, enable_llm=False)
+
+    uber_eats = [
+        {
+            "description": "UBER *EATSHELP.UBER.",
+            "amount": -450.0,
+            "account": "cc-hdfc-test",
+        },
+        {
+            "description": "UBEREATS ORDER",
+            "amount": -350.0,
+            "account": "cc-hdfc-test",
+        },
+    ]
+    categorizer.categorize(uber_eats)
+    assert uber_eats[0]["category"] == "Expense:Dining"
+    assert uber_eats[1]["category"] == "Expense:Dining"
+
+    # Verify the Local Travel regex itself excludes a standalone 'UBER *EATS'.
+    local_travel_rules = [
+        m for m in categorizer.matchers if m["category"] == "Expense:Local Travel"
+    ]
+    write_matchers(mock_matchers_file, local_travel_rules)
+    travel_only = Categorizer(matchers_file=mock_matchers_file)
+    assert (
+        travel_only._match_rules(
+            {"description": "UBER *EATS", "account": "cc-hdfc-test"}, is_debit=True
+        )
+        is None
+    )
+
+    for desc in ("UBER INDIA SYSTEMS PRINOIDA", "OLACABS BANGALORE"):
+        txn = [{"description": desc, "amount": -300.0, "account": "cc-hdfc-test"}]
+        categorizer.categorize(txn)
+        assert txn[0]["category"] == "Expense:Local Travel", desc
+
+
+def test_credit_card_overpayment_refunds_booked_as_transfer(mock_matchers_file):
+    """CC overpayment/credit-balance refunds stay Transfer:Credit Card for both
+    debits and credits, beating both Layer-1 history and a Reversal refund rule."""
+    with open("data/matchers.example.json", "r", encoding="utf-8") as f:
+        matchers = json.load(f)
+    matchers.append(
+        {
+            "category": "Reversal",
+            "debit": False,
+            "use_regex": True,
+            "description": [r"\brefund"],
+        }
+    )
+    write_matchers(mock_matchers_file, matchers)
+
+    categorizer = Categorizer(matchers_file=mock_matchers_file)
+    categorizer.build_index(
+        [
+            {
+                "description": "EXC PYT REFUND TO AC 1252",
+                "amount": -5000.0,
+                "category": "Expense:Household",
+                "account": "cc-icici-test",
+            },
+            {
+                "description": "CREDIT BALANCE REFUND 1590000000699060-1004",
+                "amount": 5000.0,
+                "category": "Reversal",
+                "account": "bank-hdfc-test",
+            },
+        ],
+        enable_llm=False,
+    )
+
+    txns = [
+        {
+            "description": "EXC PYT REFUND TO AC 1252",
+            "amount": -5000.0,
+            "account": "cc-icici-test",
+        },
+        {
+            "description": "CREDIT BALANCE REFUND 1590000000699060-1004",
+            "amount": 5000.0,
+            "account": "bank-hdfc-test",
+        },
+        {
+            "description": "REFUND FROM STORE",
+            "amount": 250.0,
+            "account": "cc-icici-test",
+        },
+    ]
+    categorizer.categorize(txns)
+    assert txns[0]["category"] == "Transfer:Credit Card"
+    assert txns[1]["category"] == "Transfer:Credit Card"
+    assert txns[2]["category"] == "Reversal"
