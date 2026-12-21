@@ -62,6 +62,12 @@ _GLUED_NOISE_RE = re.compile(
     r"(?:smartbuy|bangalore|bengaluru|mumbai|delhi|gurgaon|chennai|hyderabad|kochi|pune|noida|kolkata)",
     re.IGNORECASE,
 )
+_VPA_HANDLE_RE = re.compile(r"\S*@\S*")
+_IFSC_CODE_RE = re.compile(r"\b[a-z]{4}0[a-z0-9]{6}\b", re.IGNORECASE)
+_STRUCTURED_NEFT_IMPS_RE = re.compile(
+    r"^\s*(?:neft|imps)\s+(?:cr|dr)\s*[-/]\s*[a-z]{4}0[a-z0-9]{6}\s*[-/]\s*([^-/]+)",
+    re.IGNORECASE,
+)
 _REFUND_STOPWORDS = frozenset(
     {
         "neft",
@@ -96,6 +102,19 @@ _REFUND_STOPWORDS = frozenset(
         "icici",
         "axis",
         "sbi",
+        "okhdfcbank",
+        "okicici",
+        "okaxis",
+        "oksbi",
+        "okbizaxis",
+        "okkotak",
+        "ybl",
+        "ibl",
+        "axl",
+        "paytm",
+        "ptaxis",
+        "ptsbi",
+        "apl",
         "value",
         "ref",
         "via",
@@ -189,6 +208,11 @@ def _refund_merchant_signature(desc: Any) -> tuple[str, set[str]]:
     s = str(desc or "").lower()
     s = _TRAILING_REF_RE.sub("", s)
     s = _LEADING_EMI_RE.sub("", s)
+    m_neft = _STRUCTURED_NEFT_IMPS_RE.match(s)
+    if m_neft:
+        s = m_neft.group(1)
+    s = _VPA_HANDLE_RE.sub(" ", s)
+    s = _IFSC_CODE_RE.sub(" ", s)
     compact = re.sub(r"[^a-z]", "", s)
     spaced = _GLUED_NOISE_RE.sub(" ", s)
     tokens = {
@@ -230,9 +254,7 @@ def _flag_remark(txn: dict[Hashable, Any], remark: str) -> None:
         return
     if remark in cur_str:
         return
-    if cur_str.lower().startswith("addon:") or cur_str.lower().startswith(
-        "addon-repay:"
-    ):
+    if cur_str.lower().startswith(("addon:", "addon-repay:", "auto-refund-match:")):
         txn["remarks"] = f"{cur_str}; {remark}"
 
 
@@ -454,8 +476,8 @@ class Categorizer:
 
     def _match_refund_to_debit(
         self, txn: dict[Hashable, Any], extra_debits: list[dict[str, Any]]
-    ) -> Optional[tuple[str, datetime.date]]:
-        """Match a credit against recent debits; return (category, debit_date) if unique."""
+    ) -> Optional[tuple[str, datetime.date, str]]:
+        """Match a credit against recent debits; return (category, debit_date, match_kind)."""
         credit_date = _to_date(txn.get("date"))
         if credit_date is None:
             return None
@@ -463,6 +485,7 @@ class Categorizer:
         if credit_mag <= 0:
             return None
         desc = str(txn.get("description") or "")
+        desc_low = desc.lower()
         if is_card_bill_payment_or_cashback(desc, credit_mag):
             return None
 
@@ -470,6 +493,14 @@ class Categorizer:
         exact_days = int(self.guards["refund_exact_amount_days"])
         tol = float(self.guards["refund_amount_tolerance"])
         credit_acct = str(txn.get("account") or "").strip().lower()
+        has_refund_cue = bool(_REFUND_CUE_RE.search(desc))
+        is_cc_credit = credit_acct.startswith("cc-")
+
+        # Exclude bank P2P UPI credits lacking explicit refund cues from all
+        # refund-matching steps so shared PSP handles/surnames never false-match.
+        if credit_acct.startswith("bank-") and "upi" in desc_low and not has_refund_cue:
+            return None
+
         credit_sig = _refund_merchant_signature(desc)
 
         window = [
@@ -495,30 +526,33 @@ class Categorizer:
             cats = {d["category"] for d in chosen}
             if len(cats) == 1:
                 best = max(chosen, key=lambda d: d["date"])
-                return best["category"], best["date"]
+                return best["category"], best["date"], "refund_match"
             return None
 
-        # Step 2: Same merchant + matching or smaller refund amount within lookback_days.
-        partial_merch = [d for d in merch_hits if credit_mag <= d["abs_amount"] + tol]
-        if partial_merch:
-            same_acct = [d for d in partial_merch if d["account"] == credit_acct]
-            chosen = same_acct if same_acct else partial_merch
-            cats = {d["category"] for d in chosen}
-            if len(cats) == 1:
-                best = min(
-                    chosen,
-                    key=lambda d: (
-                        abs(d["abs_amount"] - credit_mag),
-                        -d["date"].toordinal(),
-                    ),
-                )
-                return best["category"], best["date"]
-            return None
+        # Step 2: Same merchant + smaller refund amount within lookback_days.
+        # Restricted to CC credits or credits carrying an explicit refund cue so
+        # unrelated bank NEFT/IMPS credits cannot partial-match a larger debit.
+        if is_cc_credit or has_refund_cue:
+            partial_merch = [
+                d for d in merch_hits if credit_mag <= d["abs_amount"] + tol
+            ]
+            if partial_merch:
+                same_acct = [d for d in partial_merch if d["account"] == credit_acct]
+                chosen = same_acct if same_acct else partial_merch
+                cats = {d["category"] for d in chosen}
+                if len(cats) == 1:
+                    best = min(
+                        chosen,
+                        key=lambda d: (
+                            abs(d["abs_amount"] - credit_mag),
+                            -d["date"].toordinal(),
+                        ),
+                    )
+                    return best["category"], best["date"], "refund_match"
+                return None
 
         # Step 3: Exact-amount fallback (±tol) within exact_days on the same account.
-        # Restricted to CC accounts or bank credits with explicit refund cues so
-        # coincidental P2P UPI transfers never inherit an unrelated debit category.
-        if credit_acct.startswith("cc-") or _REFUND_CUE_RE.search(desc):
+        if is_cc_credit or has_refund_cue:
             same_acct_exact = [
                 d
                 for d in window
@@ -530,7 +564,7 @@ class Categorizer:
                 cats = {d["category"] for d in same_acct_exact}
                 if len(cats) == 1:
                     best = max(same_acct_exact, key=lambda d: d["date"])
-                    return best["category"], best["date"]
+                    return best["category"], best["date"], "refund_match_amount_only"
         return None
 
     def _apply_review_guards(
@@ -754,11 +788,7 @@ class Categorizer:
                 if lk_cat and str(lk_cat).strip().lower() in self.retired_categories:
                     lk_cat, lk_src = None, None
 
-            if (
-                lk_src == "exact"
-                and lk_cat
-                and str(lk_cat).strip().lower() != "reversal"
-            ):
+            if lk_src == "exact" and lk_cat and _is_protected_credit_category(lk_cat):
                 txn["category"] = lk_cat
                 sources["exact"] = sources.get("exact", 0) + 1
                 txn_sources[i] = "exact"
@@ -773,11 +803,11 @@ class Categorizer:
 
             refund_match = self._match_refund_to_debit(txn, batch_debits)
             if refund_match is not None:
-                orig_cat, orig_date = refund_match
+                orig_cat, orig_date, match_kind = refund_match
                 txn["category"] = orig_cat
                 _set_auto_remark(txn, f"{REFUND_MATCH_PREFIX}{orig_date.isoformat()}")
                 sources["refund_match"] = sources.get("refund_match", 0) + 1
-                txn_sources[i] = "refund_match"
+                txn_sources[i] = match_kind
                 continue
 
             if rule_cat is not None and rule_cat.strip().lower() != "reversal":

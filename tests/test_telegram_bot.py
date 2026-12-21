@@ -2359,3 +2359,139 @@ def test_triage_split_loads_allowed_categories_once(tmp_path, monkeypatch):
     )
     assert calls == 1
     assert "✓ #1 split posted" in client.sent[-1]["text"]
+
+
+def test_triage_split_uncategorized_currency_and_mismatch_and_direct_sheets(tmp_path):
+    """Covers: (1) /split on Uncategorized promotes col F to first leg (no Uncategorized
+    offset); (2) ₹-formatted sheet cells parse cleanly; (3) already-journaled marker with
+    different legs warns instead of lying; (4) Google-style self.sheets path bypasses
+    GoogleDataSource @retry_on_gcp_error."""
+    from src.csv_data_source import CSVDataSource
+    from src.triage import TriageStore
+
+    ds = CSVDataSource(str(tmp_path / "db"))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "01/08/2026",
+                "MYSTERY STORE",
+                "₹10,000.00",
+                "",
+                "Uncategorized",
+                "REVIEW: auto-categorization uncertain",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-02",
+                "REF1",
+                "100.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-03",
+                "REF2",
+                "100.00",
+                "",
+                "Expense:Baby",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+        ],
+    )
+    triage_path = str(tmp_path / "pending_triage.json")
+    store = TriageStore(triage_path)
+    items = store.register_candidates(
+        {
+            "bank": [],
+            "cc": [
+                {
+                    "date": datetime.date(2026, 8, 1),
+                    "description": "MYSTERY STORE",
+                    "amount": -10000.0,
+                    "category": "Uncategorized",
+                    "account": "cc-hdfc-infiniametal",
+                    "remarks": "REVIEW: auto-categorization uncertain",
+                }
+            ],
+        }
+    )
+    fp_short = items[0]["fingerprint"][:8]
+    client = FakeChatClient()
+    bot = TelegramCashBot(
+        ds,
+        SETTINGS,
+        str(tmp_path / "state.json"),
+        chat_client=client,  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=triage_path,
+    )
+    bot.process_message(
+        {
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 1 6000 Expense:Baby 4000 Expense:Gifts",
+        }
+    )
+    assert "✓ #1 split posted" in client.sent[-1]["text"]
+    cc_rows = ds.get_transaction_log_data("cc")
+    assert cc_rows[1][4] == "Expense:Baby"  # promoted from Uncategorized
+    assert cc_rows[1][5] == ""
+    cash_rows = ds.get_cash_log_data()
+    assert cash_rows[0][0] == "2026-08-01"  # normalized ISO date
+    assert cash_rows[0][4] == "Expense:Gifts"
+    assert cash_rows[0][5] == f"auto:triage-split:1:{fp_short}:Expense:Gifts"
+    assert cash_rows[1][4] == "Expense:Baby"
+    assert cash_rows[1][5] == f"auto:triage-split:1:{fp_short}:offset"
+
+    # Re-open item and attempt conflicting /split -> warns about leg mismatch.
+    store_data = json.loads(Path(triage_path).read_text(encoding="utf-8"))
+    store_data["items"]["1"]["status"] = "open"
+    Path(triage_path).write_text(json.dumps(store_data), encoding="utf-8")
+    bot.process_message(
+        {
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 1 5000 Expense:Baby 5000 Expense:Gifts",
+        }
+    )
+    assert "different legs" in client.sent[-1]["text"]
+
+    # Direct self.sheets path raises Exception (not SystemExit) on Sheets failure.
+    class _FailBatchSheets:
+        def spreadsheets(self):
+            return self
+
+        def values(self):
+            return self
+
+        def batchUpdate(self, **kwargs):
+            raise RuntimeError("API 503")
+
+        def append(self, **kwargs):
+            raise RuntimeError("API 503")
+
+    class _FailDS:
+        sheets_service = _FailBatchSheets()
+
+        def update_transaction_cells(self, *args, **kwargs):
+            raise SystemExit(1)
+
+        def append_cash_rows(self, *args, **kwargs):
+            raise SystemExit(1)
+
+    bot_sheets = TelegramCashBot(
+        _FailDS(),
+        SETTINGS,
+        str(tmp_path / "state2.json"),
+        chat_client=client,  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=str(tmp_path / "t2.json"),
+    )
+    with pytest.raises(RuntimeError, match="API 503"):
+        bot_sheets._update_transaction_cells("cc", [(0, "Expense:Baby", "")])
+    with pytest.raises(RuntimeError, match="API 503"):
+        bot_sheets._append_cash_rows([["2026-08-01", "x", "1", "", "A", "m"]])

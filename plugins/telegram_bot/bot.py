@@ -34,16 +34,20 @@ from src.chat_client import (
 )
 from src.constants import (
     ADDON_CARDS,
+    BANK_TRANSACTIONS_SHEET_NAME,
+    CC_TRANSACTIONS_SHEET_NAME,
     DEFAULT_CATEGORY,
     EXPECTED_SHEET_COLUMNS,
     RETIRED_CATEGORIES,
     TRANSACTIONS_SHEET_ID,
 )
+from src.google_data_source import _normalize_date_str
 from src.llm_client import LLMClient, LLMGatewayError
 from src.triage import (
     TriageStore,
     find_verified_sheet_row,
     format_triage_item_line,
+    parse_money,
     strip_review_remarks,
 )
 
@@ -694,18 +698,66 @@ class TelegramCashBot:
     def _append_cash_rows(self, rows: list[list[Any]]) -> None:
         if not rows:
             return
+        # Call self.sheets directly when present so @retry_on_gcp_error cannot
+        # raise SystemExit or blindly retry a non-idempotent append().
+        if self.sheets:
+            self.sheets.spreadsheets().values().append(
+                spreadsheetId=TRANSACTIONS_SHEET_ID,
+                range=f"'{CASH_SHEET_NAME}'!B:G",
+                valueInputOption="USER_ENTERED",
+                insertDataOption="INSERT_ROWS",
+                body={"values": rows},
+            ).execute()
+            return
         if hasattr(self.ds, "append_cash_rows"):
             self.ds.append_cash_rows(rows)
             return
-        if not self.sheets:
-            raise RuntimeError("No cash ledger writer available on data_source")
-        self.sheets.spreadsheets().values().append(
-            spreadsheetId=TRANSACTIONS_SHEET_ID,
-            range=f"'{CASH_SHEET_NAME}'!B:G",
-            valueInputOption="USER_ENTERED",
-            insertDataOption="INSERT_ROWS",
-            body={"values": rows},
-        ).execute()
+        raise RuntimeError("No cash ledger writer available on data_source")
+
+    def _update_transaction_cells(
+        self,
+        sheet: str,
+        updates: list[tuple[int, Optional[str], Optional[str]]],
+    ) -> int:
+        if not updates:
+            return 0
+        # Bypass GoogleDataSource's @retry_on_gcp_error (SystemExit) when
+        # self.sheets is attached so _should_retry_event handles errors cleanly.
+        if self.sheets:
+            sheet_name = (
+                BANK_TRANSACTIONS_SHEET_NAME
+                if sheet == "bank"
+                else CC_TRANSACTIONS_SHEET_NAME
+            )
+            data: list[dict[str, Any]] = []
+            for row_index, category, remarks in updates:
+                if category is not None:
+                    data.append(
+                        {
+                            "range": f"{sheet_name}!F{row_index + 3}",
+                            "values": [[category]],
+                        }
+                    )
+                if remarks is not None:
+                    data.append(
+                        {
+                            "range": f"{sheet_name}!G{row_index + 3}",
+                            "values": [[remarks]],
+                        }
+                    )
+            if not data:
+                return 0
+            resp = (
+                self.sheets.spreadsheets()
+                .values()
+                .batchUpdate(
+                    spreadsheetId=TRANSACTIONS_SHEET_ID,
+                    body={"valueInputOption": "RAW", "data": data},
+                )
+                .execute()
+            )
+            return int(resp.get("totalUpdatedCells", 0))
+        return int(self.ds.update_transaction_cells(sheet, updates))
 
     def _handle_triage_list(self) -> None:
         open_items = self.triage_store.list_open()
@@ -753,7 +805,7 @@ class TelegramCashBot:
             cur_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
             cur_rem = row[rem_col] if len(row) > rem_col else ""
             cleaned_rem = strip_review_remarks(cur_rem)
-            self.ds.update_transaction_cells(
+            self._update_transaction_cells(
                 item["sheet"], [(row_idx, None, cleaned_rem)]
             )
             self.triage_store.resolve(item_id, f"ok:{cur_cat}")
@@ -787,7 +839,7 @@ class TelegramCashBot:
             old_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
             cur_rem = row[rem_col] if len(row) > rem_col else ""
             cleaned_rem = strip_review_remarks(cur_rem)
-            self.ds.update_transaction_cells(
+            self._update_transaction_cells(
                 item["sheet"], [(row_idx, canon_cat, cleaned_rem)]
             )
             self.triage_store.resolve(item_id, f"fix:{canon_cat}")
@@ -828,7 +880,9 @@ class TelegramCashBot:
             cr_col = EXPECTED_SHEET_COLUMNS.index("Credit")
             orig_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
             orig_rem = row[rem_col] if len(row) > rem_col else ""
-            orig_date = str(row[date_col]).strip()
+            orig_date = _normalize_date_str(str(row[date_col]).strip()) or str(
+                item.get("date") or ""
+            )
             orig_desc = str(row[desc_col]).strip()
             orig_amt = _to_float(row[cr_col]) - _to_float(row[dr_col])
 
@@ -840,22 +894,53 @@ class TelegramCashBot:
                 )
                 return
 
-            existing_cash = self._read_cash_rows()
-            marker_prefix = f"{TRIAGE_SPLIT_MARKER_PREFIX}:{item_id}:"
-            already_journaled = any(
-                len(r) >= 6 and marker_prefix in str(r[5]) for r in existing_cash
-            )
+            # Promote Uncategorized/blank rows to the first leg's real category
+            # so run_recategorize_mode cannot later double-count them.
+            promote_orig = not orig_cat or orig_cat.lower() == DEFAULT_CATEGORY.lower()
+            anchor_cat = resolved_legs[0][1] if promote_orig else orig_cat
+            new_col_f: Optional[str] = anchor_cat if promote_orig else None
 
             moved_by_cat: dict[str, float] = {}
             for amt, cat in resolved_legs:
-                if cat.lower() == orig_cat.lower():
+                if cat.lower() == anchor_cat.lower():
                     continue
                 moved_by_cat[cat] = round(moved_by_cat.get(cat, 0.0) + amt, 2)
+
+            is_debit = orig_amt < 0
+            existing_cash = self._read_cash_rows()
+            fp_short = str(item.get("fingerprint") or "")[:8]
+            marker_prefix = (
+                f"{TRIAGE_SPLIT_MARKER_PREFIX}:{item_id}:{fp_short}:"
+                if fp_short
+                else f"{TRIAGE_SPLIT_MARKER_PREFIX}:{item_id}:"
+            )
+            matching_rows = [
+                r for r in existing_cash if len(r) >= 6 and marker_prefix in str(r[5])
+            ]
+            already_journaled = bool(matching_rows)
+            if already_journaled:
+                existing_moved: dict[str, float] = {}
+                for r in matching_rows:
+                    if str(r[5]).endswith(":offset"):
+                        continue
+                    c_name = str(r[4]).strip()
+                    val = _to_float(r[2]) if is_debit else _to_float(r[3])
+                    existing_moved[c_name] = round(
+                        existing_moved.get(c_name, 0.0) + val, 2
+                    )
+                if existing_moved != moved_by_cat:
+                    existing_str = ", ".join(
+                        f"{c} ₹{v:,.2f}" for c, v in sorted(existing_moved.items())
+                    )
+                    self.send_message(
+                        f"✗ Triage item #{item_id} already has a split journal "
+                        f"with different legs ({existing_str or 'none'}). Check Cash Transactions."
+                    )
+                    return
 
             rows_to_append: list[list[Any]] = []
             if not already_journaled and moved_by_cat:
                 total_moved = round(sum(moved_by_cat.values()), 2)
-                is_debit = orig_amt < 0
                 for cat, amt in sorted(moved_by_cat.items()):
                     dr = f"{amt:.2f}" if is_debit else ""
                     cr = "" if is_debit else f"{amt:.2f}"
@@ -869,16 +954,15 @@ class TelegramCashBot:
                             f"{marker_prefix}{cat}",
                         ]
                     )
-                off_cat = orig_cat or DEFAULT_CATEGORY
                 off_dr = "" if is_debit else f"{total_moved:.2f}"
                 off_cr = f"{total_moved:.2f}" if is_debit else ""
                 rows_to_append.append(
                     [
                         orig_date,
-                        f"Split #{item_id} offset (from {off_cat})",
+                        f"Split #{item_id} offset (from {anchor_cat})",
                         off_dr,
                         off_cr,
-                        off_cat,
+                        anchor_cat,
                         f"{marker_prefix}offset",
                     ]
                 )
@@ -890,8 +974,8 @@ class TelegramCashBot:
                 self._append_cash_rows(rows_to_append)
 
             cleaned_rem = strip_review_remarks(orig_rem)
-            self.ds.update_transaction_cells(
-                item["sheet"], [(row_idx, None, cleaned_rem)]
+            self._update_transaction_cells(
+                item["sheet"], [(row_idx, new_col_f, cleaned_rem)]
             )
             summary = ", ".join(f"{cat} ₹{amt:,.2f}" for amt, cat in resolved_legs)
             self.triage_store.resolve(item_id, f"split:{summary}")
@@ -1201,7 +1285,4 @@ class TelegramCashBot:
 
 
 def _to_float(v: Any) -> float:
-    try:
-        return float(str(v).replace(",", "")) if str(v).strip() else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+    return parse_money(v)

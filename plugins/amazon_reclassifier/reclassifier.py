@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -100,16 +101,18 @@ class AmazonReclassifier:
     def _exclude_already_booked_orders(
         self,
         items: list[AmazonItem],
-        cc_txns: list[dict[Any, Any]],
+        cc_window_txns: list[dict[Any, Any]],
+        ym: str,
     ) -> tuple[list[AmazonItem], list[tuple[str, str, float]], dict[str, float]]:
         """Two-step double-count guard:
-        1. Greedily match non-Household CC debits to Gmail orders by total (±₹15, ±5d)
-           so manually reclassified orders (e.g. Life Event, Expense:Gifts) are dropped.
-        2. Net any remaining unmatched non-Household Amazon CC spend per category.
+        1. Greedily match non-Household CC debits across the ±5d window to Gmail
+           orders by total (±₹15, ±5d) so manually reclassified orders (including
+           cross-month charges like Nov 30 -> Dec 2) are dropped.
+        2. Net unmatched non-Household Amazon CC spend strictly within ``ym``.
         """
         non_hh_cc = [
             t
-            for t in cc_txns
+            for t in cc_window_txns
             if str(t.get("category") or "").strip()
             not in ("", DEFAULT_CATEGORY, SOURCE_CATEGORY)
         ]
@@ -168,6 +171,8 @@ class AmazonReclassifier:
 
         cc_by_cat_raw: dict[str, float] = defaultdict(float)
         for txn in unmatched_cc:
+            if txn["date"].strftime("%Y-%m") != ym:
+                continue
             cat = str(txn.get("category") or "").strip()
             cc_by_cat_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
         cc_already_booked = {
@@ -175,9 +180,39 @@ class AmazonReclassifier:
         }
         return remaining_items, matched_log, cc_already_booked
 
+    @staticmethod
+    def _triage_split_amazon_by_cat(
+        cash_rows: list[list[Any]], ym: str
+    ) -> dict[str, float]:
+        """Collect Amazon spend already split out of Household via Slice 3 /split."""
+        totals: dict[str, float] = defaultdict(float)
+        for row in cash_rows:
+            if len(row) < 6:
+                continue
+            rem = str(row[5])
+            if "auto:triage-split:" not in rem or rem.endswith(":offset"):
+                continue
+            if not str(row[0]).strip().startswith(ym):
+                continue
+            if "amazon" not in str(row[1]).lower():
+                continue
+            cat = str(row[4]).strip()
+            if not cat or cat == SOURCE_CATEGORY:
+                continue
+            raw_dr = str(row[2]).strip().replace(",", "").replace("₹", "")
+            if not raw_dr:
+                continue
+            try:
+                dr = float(raw_dr)
+            except ValueError:
+                continue
+            if dr > 0:
+                totals[cat] += dr
+        return {k: round(v, 2) for k, v in totals.items()}
+
     def run(self, ym: str, *, dry_run: bool = False) -> ReclassReport:
         """Compute (and unless dry_run, append) the monthly Amazon reclass journal."""
-        _first_day, last_day = month_bounds(ym)
+        first_day, last_day = month_bounds(ym)
         month_end_iso = last_day.isoformat()
         report = ReclassReport(month=ym, dry_run=dry_run)
 
@@ -196,16 +231,20 @@ class AmazonReclassifier:
             logger.info(f"Amazon reclassifier: no active Amazon items found for {ym}.")
             return report
 
+        win_start = first_day - datetime.timedelta(days=ORDER_MATCH_DATE_DAYS)
+        win_end = last_day + datetime.timedelta(days=ORDER_MATCH_DATE_DAYS)
         processor = TransactionProcessor(self.ds)
-        cc_month_txns = [
+        cc_window_txns = [
             t
             for t in processor.get_old_transactions("cc")
-            if t["date"].strftime("%Y-%m") == ym and _is_amazon_cc_row(t)
+            if win_start <= t["date"].date() <= win_end and _is_amazon_cc_row(t)
         ]
 
         remaining_items, matched_log, cc_already_booked = (
-            self._exclude_already_booked_orders(items, cc_month_txns)
+            self._exclude_already_booked_orders(items, cc_window_txns, ym)
         )
+        for cat, amt in self._triage_split_amazon_by_cat(existing_cash, ym).items():
+            cc_already_booked[cat] = round(cc_already_booked.get(cat, 0.0) + amt, 2)
         report.matched_cc_orders = matched_log
         report.cc_already_booked = cc_already_booked
 

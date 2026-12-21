@@ -1103,3 +1103,107 @@ def test_parse_categorizer_guards_handles_invalid_and_overrides():
     assert custom["ambiguous_merchant_thresholds"] == {"pharmeasy": 3000.0}
     bad_merch = _parse_categorizer_guards({"ambiguous_merchant_thresholds": "bad"})
     assert bad_merch["ambiguous_merchant_thresholds"] == {"pharmeasy": 2000.0}
+
+
+def test_refund_matcher_critic_regressions(mock_matchers_file):
+    """Covers: (1) non-protected exact credit history must not shadow refund matching;
+    (2) bank P2P UPI sharing @okhdfcbank never false-matches; (3) NEFT sharing
+    account-holder surname never false-matches; (4) Step-3 amount-only >= 5k gets REVIEW.
+    """
+    from datetime import datetime
+
+    from src.categorizer import HIGH_VALUE_CREDIT_REMARK, REFUND_MATCH_PREFIX
+
+    matchers = [
+        {
+            "category": "Reversal",
+            "debit": False,
+            "use_regex": True,
+            "description": [r"\brefund"],
+        }
+    ]
+    write_matchers(mock_matchers_file, matchers)
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            # Earlier PHARMEASY credit booked to Expense:Baby (non-protected!)
+            {
+                "date": datetime(2026, 4, 1),
+                "description": "PHARMEASY VIA SMARTBUYMUMBAI (Ref# VT111)",
+                "amount": 1000.0,
+                "category": "Expense:Baby",
+                "account": "cc-hdfc-infiniametal",
+            },
+            # Recent PHARMEASY Medical debit
+            {
+                "date": datetime(2026, 7, 10),
+                "description": "EMI PHARMEASY VIA SMARTBUYMUMBAI",
+                "amount": -5000.0,
+                "category": "Expense:Medical",
+                "account": "cc-hdfc-infiniametal",
+            },
+            # Rent UPI debit on @okhdfcbank
+            {
+                "date": datetime(2026, 7, 1),
+                "description": "UPI-LANDLORD-owner@okhdfcbank-HDFC0000123-RENT",
+                "amount": -60000.0,
+                "category": "Expense:Housing",
+                "account": "bank-hdfc-karti",
+            },
+            # Unrelated NEFT debit containing account holder name
+            {
+                "date": datetime(2026, 7, 2),
+                "description": "NEFT DR-ICIC0000605-RANDOM VENDOR-MOHAN KARTHIK PERUMAL-REF1",
+                "amount": -25000.0,
+                "category": "Expense:Household",
+                "account": "bank-hdfc-karti",
+            },
+            # Recent CC debit for Step-3 amount-only fallback test (>= 5k)
+            {
+                "date": datetime(2026, 7, 12),
+                "description": "OBSCURE TRAVEL PORTAL",
+                "amount": -7500.0,
+                "category": "Vacation:Travel",
+                "account": "cc-hdfc-infiniametal",
+            },
+        ]
+    )
+    txns = [
+        {
+            "date": datetime(2026, 7, 15),
+            "description": "PHARMEASY VIA SMARTBUYMUMBAI (Ref# VT222)",
+            "amount": 5000.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 7, 15),
+            "description": "UPI-FRIEND-friend@okhdfcbank-HDFC0000999-SPLIT",
+            "amount": 40000.0,
+            "account": "bank-hdfc-karti",
+        },
+        {
+            "date": datetime(2026, 7, 16),
+            "description": "NEFT CR-UTIB0000004-OTHER CORP-MOHAN KARTHIK PERUMAL-REF2",
+            "amount": 25000.0,
+            "account": "bank-hdfc-karti",
+        },
+        {
+            "date": datetime(2026, 7, 18),
+            "description": "SETTLEMENT CREDIT ACQ 8888",
+            "amount": 7500.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+    ]
+    cat.categorize(txns)
+
+    assert txns[0]["category"] == "Expense:Medical"
+    assert txns[0]["remarks"] == f"{REFUND_MATCH_PREFIX}2026-07-10"
+    assert txns[1]["category"] == DEFAULT_CATEGORY
+    assert "REVIEW:" in txns[1]["remarks"]
+    assert txns[2]["category"] == DEFAULT_CATEGORY
+    assert "REVIEW:" in txns[2]["remarks"]
+    assert txns[3]["category"] == "Vacation:Travel"
+    assert (
+        txns[3]["remarks"]
+        == f"{REFUND_MATCH_PREFIX}2026-07-12; {HIGH_VALUE_CREDIT_REMARK}"
+    )

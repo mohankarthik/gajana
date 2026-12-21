@@ -64,7 +64,14 @@ _CATEGORY_RULES: list[tuple[str, tuple[re.Pattern[str], ...]]] = []
 
 
 def _compile_keywords(words: Sequence[str]) -> tuple[re.Pattern[str], ...]:
-    return tuple(re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE) for w in words)
+    return tuple(
+        (
+            re.compile(w[3:], re.IGNORECASE)
+            if w.startswith("re:")
+            else re.compile(rf"\b{re.escape(w)}\b", re.IGNORECASE)
+        )
+        for w in words
+    )
 
 
 _CATEGORY_RULES = [
@@ -95,8 +102,12 @@ _CATEGORY_RULES = [
                 "bandage",
                 "first aid",
                 "medicine",
-                "tablet",
-                "capsule",
+                "medicine tablet",
+                "vitamin tablet",
+                "calcium tablet",
+                "iron tablet",
+                "omega capsule",
+                "multivitamin capsule",
                 "dettol antiseptic",
                 "antiseptic",
                 "betadine",
@@ -225,8 +236,7 @@ _CATEGORY_RULES = [
         "Expense:Clothing",
         _compile_keywords(
             [
-                "saree",
-                "sarees",
+                r"re:\bsarees?(?!\s*(?:bag|bags|cover|covers))\b",
                 "kurta",
                 "kurti",
                 "salwar",
@@ -339,6 +349,8 @@ _CATEGORY_RULES = [
                 "bluetooth speaker",
                 "smartwatch",
                 "ipad",
+                "galaxy tab",
+                "tablet",
                 "kindle",
                 "laptop",
                 "raspberry pi",
@@ -468,6 +480,9 @@ _CATEGORY_RULES = [
                 "hanger",
                 "storage bag",
                 "saree bag",
+                "saree bags",
+                "saree cover",
+                "saree covers",
                 "organizer",
                 "rack",
                 "shelf",

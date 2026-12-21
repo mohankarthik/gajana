@@ -151,7 +151,7 @@ def test_send_triage_digest_idempotent_disabled_and_retry(tmp_path):
         "cc": [],
     }
 
-    # Disabled toggle skips cleanly.
+    # Disabled toggle skips sending, but still registers candidates for /triage.
     client_off = _FakeChatClient()
     assert (
         send_triage_digest(
@@ -163,6 +163,7 @@ def test_send_triage_digest_idempotent_disabled_and_retry(tmp_path):
         == 0
     )
     assert client_off.sent == []
+    assert len(TriageStore(state_path).list_open()) == 1
 
     # Bridge down leaves item unalerted for retry.
     settings_path.write_text(json.dumps({"enabled": True}))
@@ -208,3 +209,23 @@ def test_send_triage_digest_idempotent_disabled_and_retry(tmp_path):
     assert "Review triage needed (1 item):" in format_triage_digest(
         TriageStore(state_path).list_open()
     )
+
+
+def test_parse_money_currency_and_corrupt_state_refused(tmp_path):
+    import pytest
+
+    from src.triage import parse_money
+
+    assert parse_money("₹91,000.00") == 91000.0
+    assert parse_money("Rs. 1,250.50 Cr") == 1250.50
+    assert parse_money("$200.00 Dr") == -200.0
+    assert parse_money("(1,000.00)") == -1000.0
+    assert parse_money("bad") == 0.0
+
+    corrupt = tmp_path / "pending_triage.json"
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    store = TriageStore(str(corrupt))
+    with pytest.raises(RuntimeError, match="corrupt"):
+        store.list_open()
+    # Original corrupt file left untouched.
+    assert corrupt.read_text(encoding="utf-8") == "{not valid json"

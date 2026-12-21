@@ -212,7 +212,58 @@ def test_parse_html_fallback_ignores_delivered_and_comforter_not_fresh():
     parsed_misc = parse_amazon_email(refund_title_order)
     assert len(parsed_misc) == 2
     assert all(not i.is_cancellation for i in parsed_misc)
-    assert parsed_misc[0].is_fresh is False
+    assert all(not i.is_fresh for i in parsed_misc)
+
+
+def test_return_subject_and_multi_partial_cancels():
+    """order-update@amazon.in 'return' subjects act as cancellations, and two
+    distinct partial-cancel emails of qty=1 each both deduct from the order."""
+    order_msg = {
+        "id": "ord-1",
+        "internalDate": "1794681000000",  # 2026-11-15 IST
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: 3 Towels"},
+            ],
+            "plain_text": (
+                "Order #\n405-7777777-1111111\n"
+                "* Cotton Bath Towel\n  Quantity: 3\n  500 INR\n"
+            ),
+        },
+    }
+    ret_1 = {
+        "id": "ret-1",
+        "internalDate": "1794767400000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <order-update@amazon.in>'},
+                {"name": "Subject", "value": "Return initiated for Cotton Bath Towel"},
+            ],
+            "plain_text": (
+                "Order #\n405-7777777-1111111\n"
+                "* Cotton Bath Towel\n  Quantity: 1\n  500 INR\n"
+            ),
+        },
+    }
+    ret_2 = {
+        "id": "ret-2",
+        "internalDate": "1794853800000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <order-update@amazon.in>'},
+                {"name": "Subject", "value": "Return initiated for Cotton Bath Towel"},
+            ],
+            "plain_text": (
+                "Order #\n405-7777777-1111111\n"
+                "* Cotton Bath Towel\n  Quantity: 1\n  500 INR\n"
+            ),
+        },
+    }
+    items = collect_monthly_items([order_msg, ret_1, ret_2], "2026-11")
+    assert len(items) == 1
+    assert items[0].quantity == 1
+    assert items[0].line_total == 500.0
 
 
 def test_reclassifier_matches_post_cancel_line_sum(tmp_path):
@@ -264,9 +315,101 @@ def test_reclassifier_matches_post_cancel_line_sum(tmp_path):
                 "category": "Expense:Gifts",
             }
         ],
+        "2026-11",
     )
     assert remaining == []
     assert matched == [("405-1111111-1111111", "Expense:Gifts", 1200.0)]
+
+
+def test_reclassifier_cross_month_match_and_triage_split_dedup(tmp_path):
+    """Nov 30 order matches Dec 2 CC charge in Step 1 without leaking unmatched
+    Dec rows into Nov Step 2, and Slice 3 triage-split Amazon rows are netted."""
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            # Dec 2 charge for Nov 30 order (within +5d) -> matched & excluded
+            [
+                "2026-12-02",
+                "AMAZON MUMBAI",
+                "12500.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            # Unmatched Dec 3 Amazon grocery debit -> must NOT deduct from Nov!
+            [
+                "2026-12-03",
+                "AMAZON PAY IN GROCERY",
+                "900.00",
+                "",
+                "Bills:Groceries",
+                "",
+                "cc-icici-amazonpay",
+            ],
+        ],
+    )
+    ds.append_cash_rows(
+        [
+            [
+                "2026-11-20",
+                "Split #9: AMAZON BIG ORDER → Expense:Baby",
+                "600.00",
+                "",
+                "Expense:Baby",
+                "auto:triage-split:9:abcd1234:Expense:Baby",
+            ],
+            [
+                "2026-11-20",
+                "Split #9 offset (from Expense:Household)",
+                "",
+                "600.00",
+                "Expense:Household",
+                "auto:triage-split:9:abcd1234:offset",
+            ],
+        ]
+    )
+    msgs = [
+        {
+            "id": "nov30-saree",
+            "internalDate": "1796000000000",  # 2026-11-30 IST
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Saree"},
+                ],
+                "plain_text": (
+                    "Order #\n405-5555555-9999999\n"
+                    "* Banarasi Silk Wedding Saree\n  Quantity: 1\n  12500 INR\nTotal\n12500 INR\n"
+                ),
+            },
+        },
+        {
+            "id": "nov-items",
+            "internalDate": "1794681000000",  # 2026-11-15 IST
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Baby & Whey"},
+                ],
+                "plain_text": (
+                    "Order #\n405-1111111-8888888\n"
+                    "* Aveeno Baby Cream\n  Quantity: 1\n  1000 INR\n"
+                    "* Optimum Nutrition Whey Protein\n  Quantity: 1\n  2000 INR\n"
+                ),
+            },
+        },
+    ]
+    fixture = tmp_path / "msgs.json"
+    fixture.write_text(json.dumps(msgs), encoding="utf-8")
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    report = AmazonReclassifier(ds, classifier=clf, fixture_path=str(fixture)).run(
+        "2026-11", dry_run=True
+    )
+    assert report.matched_cc_orders == [("405-5555555-9999999", "Life Event", 12500.0)]
+    assert report.net_moves["Bills:Groceries"] == 2000.0  # Dec 3 row did NOT leak
+    assert report.net_moves["Expense:Baby"] == 400.0  # 1000 - 600 triage-split
 
 
 def test_fetch_amazon_messages_paginates_read_only():
@@ -348,6 +491,10 @@ def test_collect_monthly_items_dedups_filters_month_and_nets_cancels():
         ("Custom Brand Acoustic Widget", False, None),
         ("Groups Therapy Handbook", False, None),
         ("Pantry Organizer Tin", False, "Expense:Household"),
+        # Specific medical/saree-bag disambiguations
+        ("Samsung Galaxy Tab A9 Tablet", False, "Expense:Electronics"),
+        ("Nespresso Coffee Capsules Pack of 20", False, "Bills:Groceries"),
+        ("SOLSTICE Cotton Saree Bags For Storage", False, "Expense:Household"),
     ],
 )
 def test_classifier_edge_cases(title, is_fresh, expected, tmp_path):

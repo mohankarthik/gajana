@@ -194,7 +194,7 @@ def _is_cancellation_email(headers: dict[str, str], body: str) -> bool:
     body_low = body.lower()
     if "return@amazon.in" in sender:
         return True
-    if any(k in subject for k in ("cancelled", "canceled", "refund")):
+    if any(k in subject for k in ("cancelled", "canceled", "refund", "return")):
         return True
     if "payments-messages@amazon.in" in sender and "refund" in body_low:
         return True
@@ -240,7 +240,7 @@ def parse_amazon_email(msg: dict[str, Any]) -> list[AmazonItem]:
             if raw_total > 0:
                 order_total = raw_total
 
-        sec_fresh = msg_fresh or bool(_FRESH_MARKER_RE.search(sec))
+        sec_fresh = msg_fresh or bool(_FRESH_MARKER_RE.search(header_chunk))
         for m_item in parsed_matches:
             name = re.sub(r"\s+", " ", m_item.group(1)).strip()
             qty = int(m_item.group(2))
@@ -328,9 +328,10 @@ def collect_monthly_items(messages: list[dict[str, Any]], ym: str) -> list[Amazo
     order_items: list[AmazonItem] = []
     cancel_items: list[AmazonItem] = []
     seen_orders: set[tuple[str, str, int, float]] = set()
-    seen_cancels: set[tuple[str, str, int, float]] = set()
+    seen_cancels: set[tuple[str, str, str, int, float]] = set()
 
     for msg in messages:
+        msg_id = str(msg.get("id") or "")
         for item in parse_amazon_email(msg):
             key = (
                 item.order_id,
@@ -339,8 +340,9 @@ def collect_monthly_items(messages: list[dict[str, Any]], ym: str) -> list[Amazo
                 round(item.unit_price, 2),
             )
             if item.is_cancellation:
-                if key not in seen_cancels:
-                    seen_cancels.add(key)
+                cancel_key = (msg_id,) + key
+                if cancel_key not in seen_cancels:
+                    seen_cancels.add(cancel_key)
                     cancel_items.append(item)
             else:
                 if item.order_date.strftime("%Y-%m") != ym:
@@ -364,5 +366,10 @@ def collect_monthly_items(messages: list[dict[str, Any]], ym: str) -> list[Amazo
                 take = min(orig.quantity, rem_qty)
                 orig.quantity -= take
                 rem_qty -= take
+        if rem_qty > 0:
+            logger.warning(
+                f"Unmatched Amazon cancellation ({cancel.order_id}, "
+                f"{cancel.item_name!r}, unmatched_qty={rem_qty})."
+            )
 
     return [item for item in order_items if item.quantity > 0]

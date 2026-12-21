@@ -36,14 +36,28 @@ def _to_date_iso(val: Any) -> str:
     return _normalize_date_str(str(val or ""))
 
 
-def _parse_money(val: Any) -> float:
-    s = str(val or "").strip().replace(",", "")
+def parse_money(val: Any) -> float:
+    """Parse formatted ledger money strings (stripping ₹, $, commas, parens, Cr/Dr)."""
+    if val is None:
+        return 0.0
+    s = str(val).strip()
     if not s:
         return 0.0
+    s = re.sub(r"^(?:rs\.?|inr)\s*", "", s, flags=re.IGNORECASE)
+    s = s.replace(",", "").replace("₹", "").replace("$", "").strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
+    if s.lower().endswith(" cr"):
+        s = s[:-3].strip()
+    elif s.lower().endswith(" dr"):
+        s = "-" + s[:-3].strip()
     try:
         return float(s)
     except ValueError:
         return 0.0
+
+
+_parse_money = parse_money
 
 
 def is_triage_candidate(txn: Mapping[Hashable, Any]) -> bool:
@@ -199,14 +213,15 @@ class TriageStore:
             with open(self.state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
-                return default
+                raise ValueError("triage state root is not a JSON object")
             data.setdefault("next_id", 1)
             data.setdefault("items", {})
             data.setdefault("seen_fingerprints", [])
             return data
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Bad triage state file {self.state_path}: {e}")
-            return default
+        except (json.JSONDecodeError, OSError, ValueError) as e:
+            raise RuntimeError(
+                f"Refusing to overwrite corrupt/unreadable triage state {self.state_path}: {e}"
+            ) from e
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
         state_dir = os.path.dirname(self.state_path) or "."
@@ -331,6 +346,11 @@ def send_triage_digest(
 
     Returns the number of items alerted (0 if disabled, empty, already alerted, or bridge down).
     """
+    store = TriageStore(state_path)
+    pending = store.register_candidates(added_by_type)
+    if not pending:
+        return 0
+
     st_path = settings_path or _DEFAULT_SETTINGS_PATH
     if os.path.exists(st_path):
         try:
@@ -338,17 +358,12 @@ def send_triage_digest(
                 st_data = json.load(f)
             if isinstance(st_data, dict) and st_data.get("enabled") is False:
                 logger.info(
-                    "Chat notifications disabled in settings; skipping triage digest."
+                    "Chat notifications disabled in settings; registered triage items without sending."
                 )
                 return 0
         except Exception as e:
             logger.warning(f"Could not read chat bot settings for triage digest: {e}")
             return 0
-
-    store = TriageStore(state_path)
-    pending = store.register_candidates(added_by_type)
-    if not pending:
-        return 0
 
     msg = format_triage_digest(pending)
     client = chat_client if chat_client is not None else ChatSocketClient()
