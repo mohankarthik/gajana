@@ -881,3 +881,38 @@ def test_update_transaction_categories_no_updates_makes_no_call(
 
     assert gds.update_transaction_categories("cc", []) == 0
     mock_sheets_service.spreadsheets.return_value.values.return_value.batchUpdate.assert_not_called()
+
+
+def test_update_transaction_cells_writes_category_and_remarks(
+    mock_service_account_credentials, mock_google_services
+):
+    from src.google_data_source import GoogleDataSource
+
+    _, mock_sheets_service = mock_google_services
+    gds = GoogleDataSource()
+    batch = (
+        mock_sheets_service.spreadsheets.return_value.values.return_value.batchUpdate
+    )
+    batch.return_value.execute.return_value = {"totalUpdatedCells": 3}
+
+    updated = gds.update_transaction_cells(
+        "bank",
+        [
+            (0, "Vacation:Lodging", "addon:Partner"),
+            (2, None, ""),
+            (3, None, None),
+        ],
+    )
+    assert updated == 3
+    body = batch.call_args.kwargs["body"]
+    assert body["valueInputOption"] == "RAW"
+    assert [(d["range"].split("!")[1], d["values"]) for d in body["data"]] == [
+        ("F3", [["Vacation:Lodging"]]),
+        ("G3", [["addon:Partner"]]),
+        ("G5", [[""]]),
+    ]
+
+    batch.reset_mock()
+    assert gds.update_transaction_cells("bank", []) == 0
+    assert gds.update_transaction_cells("bank", [(1, None, None)]) == 0
+    batch.assert_not_called()

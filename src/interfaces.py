@@ -118,6 +118,21 @@ class DataSourceInterface(abc.ABC):
         """
         pass
 
+    def update_transaction_cells(
+        self,
+        log_type: str,
+        updates: List[Tuple[int, Optional[str], Optional[str]]],
+    ) -> int:
+        """Rewrite Category (col F) and/or Remarks (col G) cells for specific rows.
+
+        Each tuple is ``(row_index, category_or_none, remarks_or_none)``, where
+        ``row_index`` is 0-based within data rows after the header and ``None``
+        leaves that cell untouched.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement update_transaction_cells."
+        )
+
     @abc.abstractmethod
     def get_first_sheet_name_from_file(self, file_id: str) -> Optional[str]:
         """Gets the name (title) of the first visible sheet in a spreadsheet file."""

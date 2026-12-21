@@ -1,0 +1,542 @@
+"""Unit and dual-mode E2E tests for plugins/amazon_reclassifier/."""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+import pytest
+
+from plugins.amazon_reclassifier.classifier import (
+    AMAZON_LLM_SYSTEM_PROMPT,
+    BASE_ALLOWED_CATEGORIES,
+    AmazonItemClassifier,
+)
+from plugins.amazon_reclassifier.gmail_orders import (
+    AmazonItem,
+    collect_monthly_items,
+    fetch_amazon_messages,
+    month_bounds,
+    parse_amazon_email,
+)
+from plugins.amazon_reclassifier.reclassifier import AmazonReclassifier
+from src.csv_data_source import CSVDataSource
+from src.llm_client import LLMUnavailableError
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+SAMPLE_EMAILS_PATH = (
+    REPO_DIR / "tests" / "fixtures" / "amazon_reclassifier" / "sample_emails.json"
+)
+RECORDED_LLM_PATH = (
+    REPO_DIR / "tests" / "fixtures" / "amazon_reclassifier" / "recorded_llm.json"
+)
+LIVE_GATEWAY_SOCKET = Path("/root/.local/state/agentic/gateway/llm.sock")
+
+
+class _UnixLLMServer:
+    """Minimal in-process AF_UNIX newline-delimited JSON gateway server."""
+
+    def __init__(
+        self, sock_path: Path, handler: Callable[[dict[str, Any]], dict[str, Any]]
+    ) -> None:
+        self.handler = handler
+        self.requests: list[dict[str, Any]] = []
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(sock_path))
+        self._srv.listen(8)
+        self._stop = False
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop:
+            try:
+                conn, _ = self._srv.accept()
+            except OSError:
+                break
+            with conn:
+                data = b""
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if b"\n" in data:
+                        break
+                if not data.strip():
+                    continue
+                req = json.loads(data.splitlines()[0].decode("utf-8"))
+                self.requests.append(req)
+                conn.sendall((json.dumps(self.handler(req)) + "\n").encode("utf-8"))
+
+    def close(self) -> None:
+        self._stop = True
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+
+def _b64(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def test_month_bounds_validation():
+    assert month_bounds("2026-11") == (
+        datetime.date(2026, 11, 1),
+        datetime.date(2026, 11, 30),
+    )
+    assert month_bounds("2024-02") == (
+        datetime.date(2024, 2, 1),
+        datetime.date(2024, 2, 29),
+    )
+    with pytest.raises(ValueError):
+        month_bounds("2026-13")
+    with pytest.raises(ValueError):
+        month_bounds("bad")
+
+
+def test_parse_multi_order_qty_pricing_voucher_zero_and_url_id():
+    """Unit price * qty, multi-order blocks, Total 0 INR voucher orders, and orderID URL fallback."""
+    body = (
+        "Your Orders\n"
+        "Order #\n"
+        "405-1234567-1234567\n"
+        '* AGRILEAF 12" Round Areca Palm Leaf Plates (48-Pack)\n'
+        "  Quantity: 2\n"
+        "  929 INR\n"
+        "Total\n"
+        "1863 INR\n"
+        "Order #\n"
+        "View order details\n"
+        "https://www.amazon.in/your-orders/order-details?orderID=405-7654321-7654321&ref_=x\n"
+        "* PRAKASAM COTTON Dhoti & Towel Set\n"
+        "  Quantity: 8\n"
+        "  464 INR\n"
+        "Total\n"
+        "0 INR\n"
+    )
+    msg = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: 2 AGRILEAF and more"},
+                {"name": "Date", "value": "Tue, 01 Dec 2026 05:38:07 +0000"},
+            ],
+            "mimeType": "multipart/alternative",
+            "parts": [{"mimeType": "text/plain", "body": {"data": _b64(body)}}],
+        }
+    }
+    items = parse_amazon_email(msg)
+    assert len(items) == 2
+    assert items[0].order_id == "405-1234567-1234567"
+    assert items[0].quantity == 2
+    assert items[0].unit_price == 929.0
+    assert items[0].line_total == 1858.0
+    assert items[0].order_total == 1863.0
+    assert items[1].order_id == "405-7654321-7654321"
+    assert items[1].quantity == 8
+    assert items[1].line_total == 3712.0
+    assert items[1].order_total is None  # 0 INR means voucher-funded
+
+
+def test_parse_html_fallback_ignores_delivered_and_comforter_not_fresh():
+    html_body = (
+        "<html><body><p>Order #</p><p>405-9999999-1111111</p>"
+        "<p>* FRESH FROM LOOM Rotary Printed Micro Fiber Comforter</p>"
+        "<p>Quantity: 1</p><p>995 INR</p></body></html>"
+    )
+    msg = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": 'Ordered: "FRESH FROM LOOM Rotary..."'},
+                {"name": "Date", "value": "Tue, 21 Jul 2026 06:29:00 +0000"},
+            ],
+            "mimeType": "text/html",
+            "body": {"data": _b64(html_body)},
+        }
+    }
+    items = parse_amazon_email(msg)
+    assert len(items) == 1
+    assert items[0].is_fresh is False
+    clf = AmazonItemClassifier(enable_llm=False)
+    assert clf.classify_deterministic(items[0]) == "Expense:Household"
+
+    delivered = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <order-update@amazon.in>'},
+                {"name": "Subject", "value": "Delivered in 7 hrs 8 mins"},
+            ],
+            "plain_text": (
+                "Order #\n* Aveeno Baby Cream\nQuantity: 1\n"
+                "Return or replace items in Your Orders"
+            ),
+        }
+    }
+    assert parse_amazon_email(delivered) == []
+
+
+def test_fetch_amazon_messages_paginates_read_only():
+    class _FakeMessages:
+        def __init__(self):
+            self.list_calls = []
+
+        def list(self, **kwargs):
+            self.list_calls.append(kwargs)
+            q = kwargs["q"]
+            if "auto-confirm@amazon.in" in q and "pageToken" not in kwargs:
+                return _Exec({"messages": [{"id": "m1"}], "nextPageToken": "p2"})
+            if "auto-confirm@amazon.in" in q and kwargs.get("pageToken") == "p2":
+                return _Exec({"messages": [{"id": "m2"}]})
+            return _Exec({"messages": [{"id": "m2"}, {"id": "m3"}]})
+
+        def get(self, **kwargs):
+            return _Exec({"id": kwargs["id"], "payload": {}})
+
+    class _Exec:
+        def __init__(self, res):
+            self._res = res
+
+        def execute(self):
+            return self._res
+
+    fake_msgs = _FakeMessages()
+
+    class _FakeUsers:
+        def messages(self):
+            return fake_msgs
+
+    class _FakeSvc:
+        def users(self):
+            return _FakeUsers()
+
+    msgs = fetch_amazon_messages(_FakeSvc(), "2026-11")
+    assert [m["id"] for m in msgs] == ["m1", "m2", "m3"]
+    assert len(fake_msgs.list_calls) == 3
+
+
+def test_collect_monthly_items_dedups_filters_month_and_nets_cancels():
+    with open(SAMPLE_EMAILS_PATH, "r", encoding="utf-8") as f:
+        msgs = json.load(f)
+    # Add an October order that must be excluded from 2026-11.
+    msgs.append(
+        {
+            "id": "msg-oct",
+            "internalDate": "1791000000000",  # 2026-10-03
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Old"},
+                ],
+                "plain_text": "Order #\n405-0000000-0000001\n* Old Item\nQuantity: 1\n100 INR\n",
+            },
+        }
+    )
+    items = collect_monthly_items(msgs, "2026-11")
+    by_name = {i.item_name: i for i in items}
+    assert "Old Item" not in by_name
+    assert by_name["Aveeno Baby Dermexa Moisturising Cream 100g"].quantity == 1
+    assert by_name["Aveeno Baby Dermexa Moisturising Cream 100g"].line_total == 680.0
+    assert by_name["Organic Banana Robusta 1 kg"].is_fresh is True
+
+
+@pytest.mark.parametrize(
+    "title,is_fresh,expected",
+    [
+        ("Friends Adult Diapers Overnight (Pack of 10)", False, "Expense:Medical"),
+        ("Optimum Nutrition Whey Protein Gold Standard", False, "Bills:Groceries"),
+        ("Pistaa's Women Cotton Kurta Set", False, "Expense:Clothing"),
+        ("Atomic Humidifier Cool Mist 3L", False, "Expense:Household"),
+        ("Aveeno Baby Daily Moisturising Lotion", False, "Expense:Baby"),
+        ("Marks & Spencer 3 Pack T-Shirt Bras", False, "Expense:Clothing"),
+        ("Anker USB-C Fast Charging Cable", False, "Expense:Electronics"),
+        ("Organic Spinach 250g", True, "Bills:Groceries"),
+        # Word-boundary non-collisions: must NOT hit bra/ups/pant!
+        ("Custom Brand Acoustic Widget", False, None),
+        ("Groups Therapy Handbook", False, None),
+        ("Pantry Organizer Tin", False, "Expense:Household"),
+    ],
+)
+def test_classifier_edge_cases(title, is_fresh, expected, tmp_path):
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    it = AmazonItem(
+        order_id="405-1111111-1111111",
+        order_date=datetime.date(2026, 11, 10),
+        item_name=title,
+        quantity=1,
+        unit_price=500.0,
+        is_fresh=is_fresh,
+    )
+    assert clf.classify_deterministic(it) == expected
+
+
+def test_classifier_llm_fallback_cache_and_error_handling(tmp_path):
+    class _StubLLM:
+        def __init__(self, resp=None, err=None):
+            self.resp = resp
+            self.err = err
+            self.calls = 0
+
+        def complete_json(self, *args, **kwargs):
+            self.calls += 1
+            if self.err:
+                raise self.err
+            return self.resp, {}
+
+    cache_path = tmp_path / "cache.json"
+    it = AmazonItem(
+        "405-1111111-1111111", datetime.date(2026, 11, 10), "Mystery Gizmo", 1, 500.0
+    )
+
+    # Off-vocab / error falls back safely to Household without caching junk.
+    bad_llm = _StubLLM(resp={"items": [{"i": 0, "category": "Bogus:Cat"}]})
+    clf_bad = AmazonItemClassifier(cache_path=str(cache_path), llm_client=bad_llm)  # type: ignore[arg-type]
+    assert clf_bad.classify_batch([it]) == ["Expense:Household"]
+    assert not cache_path.exists()
+
+    err_llm = _StubLLM(err=LLMUnavailableError("down"))
+    clf_err = AmazonItemClassifier(cache_path=str(cache_path), llm_client=err_llm)  # type: ignore[arg-type]
+    assert clf_err.classify_batch([it]) == ["Expense:Household"]
+
+    # Good LLM response gets cached; second classifier instance hits cache (0 LLM calls).
+    good_llm = _StubLLM(resp={"items": [{"i": 0, "category": "Expense:Electronics"}]})
+    clf_good = AmazonItemClassifier(cache_path=str(cache_path), llm_client=good_llm)  # type: ignore[arg-type]
+    assert clf_good.classify_batch([it]) == ["Expense:Electronics"]
+    assert good_llm.calls == 1
+
+    never_llm = _StubLLM(err=AssertionError("must hit cache"))
+    clf_cached = AmazonItemClassifier(cache_path=str(cache_path), llm_client=never_llm)  # type: ignore[arg-type]
+    assert clf_cached.classify_batch([it]) == ["Expense:Electronics"]
+    assert never_llm.calls == 0
+
+
+def test_reclassifier_dry_run_idempotency_and_double_count_netting(tmp_path):
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            # Manually moved order matching 405-5555555-5555555 (12500.00, +2d)
+            [
+                "2026-11-25",
+                "AMAZON MUMBAI",
+                "12500.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            # Already-booked Amazon grocery debit (unmatched to order total)
+            [
+                "2026-11-18",
+                "AMAZON PAY IN GROCERY",
+                "500.00",
+                "",
+                "Bills:Groceries",
+                "",
+                "cc-icici-amazonpay",
+            ],
+            # Already-booked gift card debit
+            [
+                "2026-11-19",
+                "AMAZON GIFT CARD",
+                "1000.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-icici-amazonpay",
+            ],
+            # Card bill payment / reversal / addon must be ignored
+            [
+                "2026-11-20",
+                "AMAZON PAY CREDIT CAR",
+                "15000.00",
+                "",
+                "Transfer:Credit Card",
+                "",
+                "cc-icici-amazonpay",
+            ],
+            [
+                "2026-11-21",
+                "AMAZON REFUND",
+                "",
+                "300.00",
+                "Reversal",
+                "",
+                "cc-icici-amazonpay",
+            ],
+        ],
+    )
+    clf = AmazonItemClassifier(
+        cache_path=str(tmp_path / "cache.json"), enable_llm=False
+    )
+    rec = AmazonReclassifier(ds, classifier=clf, fixture_path=str(SAMPLE_EMAILS_PATH))
+
+    dry = rec.run("2026-11", dry_run=True)
+    assert dry.dry_run is True
+    assert dry.rows_written == 0
+    assert ds.get_cash_log_data() == []
+    assert dry.matched_cc_orders == [("405-5555555-5555555", "Life Event", 12500.0)]
+    assert dry.net_moves["Expense:Baby"] == 680.0
+    assert dry.net_moves["Expense:Medical"] == 520.0
+    assert dry.net_moves["Bills:Groceries"] == 2795.0  # 3200 + 95 - 500
+    assert dry.net_moves["Expense:Clothing"] == 1499.0  # Life Event saree excluded!
+
+    posted = rec.run("2026-11", dry_run=False)
+    assert posted.rows_written == len(posted.journal_rows)
+    cash_rows = ds.get_cash_log_data()
+    assert len(cash_rows) == posted.rows_written
+    sum_dr = sum(float(r[2]) for r in cash_rows if r[2])
+    sum_cr = sum(float(r[3]) for r in cash_rows if r[3])
+    assert abs(sum_dr - sum_cr) < 1e-6
+    assert cash_rows[-1][4] == "Expense:Household"
+    assert cash_rows[-1][5] == "auto:amazon-reclass:2026-11:offset"
+
+    # Second run is a strict no-op.
+    rerun = rec.run("2026-11", dry_run=False)
+    assert rerun.already_posted is True
+    assert rerun.rows_written == 0
+    assert len(ds.get_cash_log_data()) == len(cash_rows)
+
+
+def test_e2e_amazon_reclassifier_dual_mode(tmp_path, monkeypatch):
+    """Dual-mode E2E: offline fixture replay via Unix socket (default) or live LLM."""
+    live = os.environ.get("AGENTIC_LIVE_LLM_E2E") == "1"
+    recorded = json.loads(RECORDED_LLM_PATH.read_text(encoding="utf-8"))
+    expected_sha = hashlib.sha256(AMAZON_LLM_SYSTEM_PROMPT.encode("utf-8")).hexdigest()
+    assert (
+        recorded["prompt_schema_sha256"] == expected_sha
+    ), "AMAZON_LLM_SYSTEM_PROMPT changed; re-record tests/fixtures/amazon_reclassifier/recorded_llm.json"
+
+    ds = CSVDataSource(str(tmp_path / "db"))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-11-25",
+                "AMAZON MUMBAI",
+                "12500.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-11-18",
+                "AMAZON PAY IN GROCERY",
+                "500.00",
+                "",
+                "Bills:Groceries",
+                "",
+                "cc-icici-amazonpay",
+            ],
+        ],
+    )
+    cache_path = tmp_path / "amazon_cache.json"
+
+    srv = None
+    if live:
+        sock_path = Path(
+            os.environ.get("AGENTIC_LLM_SOCKET") or str(LIVE_GATEWAY_SOCKET)
+        )
+        assert sock_path.exists(), f"Live LLM gateway socket missing: {sock_path}"
+        env = dict(os.environ)
+        env["AGENTIC_LLM_SOCKET"] = str(sock_path)
+    else:
+        sock_path = tmp_path / "llm.sock"
+
+        def _handler(req: dict[str, Any]) -> dict[str, Any]:
+            if req.get("op") == "ping":
+                return {"ok": True}
+            return {
+                "ok": True,
+                "data": recorded["items_response"],
+                "meta": {"model": recorded["recorded_model"]},
+            }
+
+        srv = _UnixLLMServer(sock_path, _handler)
+        env = dict(os.environ)
+        env["AGENTIC_LLM_SOCKET"] = str(sock_path)
+        env["LLM_GATEWAY_SOCKET"] = str(sock_path)
+
+    try:
+        res = subprocess.run(
+            [
+                sys.executable,
+                "run_amazon_reclassifier.py",
+                "--month",
+                "2026-11",
+                "--csv-db-path",
+                str(tmp_path / "db"),
+                "--gmail-fixture",
+                str(SAMPLE_EMAILS_PATH),
+                "--cache-path",
+                str(cache_path),
+            ],
+            cwd=str(REPO_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"CLI failed:\n{res.stdout}\n{res.stderr}"
+        assert "Amazon Reclassifier Report (2026-11)" in res.stdout
+
+        cash_rows = ds.get_cash_log_data()
+        assert cash_rows, "Expected zero-sum journal rows in Cash Transactions.csv"
+        sum_dr = sum(float(r[2]) for r in cash_rows if r[2])
+        sum_cr = sum(float(r[3]) for r in cash_rows if r[3])
+        assert abs(sum_dr - sum_cr) < 1e-6
+
+        if srv is not None:
+            complete_reqs = [r for r in srv.requests if r.get("op") == "complete"]
+            assert len(complete_reqs) == 1
+            assert complete_reqs[0]["title"] == "gajana_amazon_reclass"
+            assert "<untrusted_artifact_payload>" in complete_reqs[0]["prompt"]
+
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert "zenvora acoustic foam panel pack of 6" in cached
+        assert (
+            cached["zenvora acoustic foam panel pack of 6"] in BASE_ALLOWED_CATEGORIES
+        )
+
+        # Re-run is strict no-op and makes zero additional LLM calls.
+        res2 = subprocess.run(
+            [
+                sys.executable,
+                "run_amazon_reclassifier.py",
+                "--month",
+                "2026-11",
+                "--csv-db-path",
+                str(tmp_path / "db"),
+                "--gmail-fixture",
+                str(SAMPLE_EMAILS_PATH),
+                "--cache-path",
+                str(cache_path),
+            ],
+            cwd=str(REPO_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res2.returncode == 0
+        assert "already posted" in res2.stdout
+        assert len(ds.get_cash_log_data()) == len(cash_rows)
+        if srv is not None:
+            assert len([r for r in srv.requests if r.get("op") == "complete"]) == 1
+    finally:
+        if srv is not None:
+            srv.close()
+        monkeypatch.undo()

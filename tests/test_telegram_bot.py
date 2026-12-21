@@ -1929,3 +1929,351 @@ def test_help_mentions_voice_notes(tmp_path):
     reply = client.sent[-1]["text"]
     assert "voice note" in reply.lower()
     assert "tanglish" in reply.lower()
+    assert (
+        "/triage" in reply and "/split" in reply and "/fix" in reply and "/ok" in reply
+    )
+
+
+# --- Slice 3: /triage, /ok, /fix, /split --------------------------------------
+
+
+def test_parse_split_args_multi_word_categories():
+    from plugins.telegram_bot.bot import parse_split_args
+
+    assert parse_split_args("1 20000 Expense:Household 10826 Expense:Gifts") == (
+        1,
+        [(20000.0, "Expense:Household"), (10826.0, "Expense:Gifts")],
+    )
+    assert parse_split_args("2 ₹5,000 Expense:Personal Care 6386.36 Expense:Baby") == (
+        2,
+        [(5000.0, "Expense:Personal Care"), (6386.36, "Expense:Baby")],
+    )
+    assert parse_split_args("3 25000 Life Event 17000 Transfer:Credit Card") == (
+        3,
+        [(25000.0, "Life Event"), (17000.0, "Transfer:Credit Card")],
+    )
+    assert parse_split_args("3 1000 Expense:Dining") is None  # <2 legs
+    assert parse_split_args("bad 100 A 200 B") is None
+    assert parse_split_args("1 junk 100 A 200 B") is None
+    assert parse_split_args("1 0 A 200 B") is None
+
+
+def test_triage_commands_e2e_csv_and_unix_chat_socket(tmp_path, monkeypatch):
+    """Offline E2E: send_triage_digest -> AF_UNIX chat.sock -> run_once() handling
+    /triage, /fix, /split (debit & credit), /ok, plus validation/safety rejections."""
+    from src.csv_data_source import CSVDataSource
+    from src.triage import send_triage_digest
+
+    db_dir = tmp_path / "db"
+    ds = CSVDataSource(str(db_dir))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-08-01",
+                "HOLIDAY INN EXPRESS",
+                "91000.00",
+                "",
+                "Expense:Dining",
+                "REVIEW: high-value spend — verify category",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-02",
+                "GYFTR VIA SMARTBUY",
+                "30826.00",
+                "",
+                "Expense:Household",
+                "addon:Partner; REVIEW: high-value spend — verify category",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-03",
+                "PHARMEASY VIA SMARTBUY",
+                "11386.00",
+                "",
+                "Expense:Medical",
+                "REVIEW: mixed-category merchant — verify/split",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-04",
+                "VACATION LODGING REF",
+                "500.00",
+                "",
+                "Vacation:Lodging",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-05",
+                "LIFE EVENT REF",
+                "500.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-06",
+                "BABY REF",
+                "500.00",
+                "",
+                "Expense:Baby",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-06",
+                "GIFTS REF",
+                "500.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+        ],
+    )
+    ds.write_transactions_to_log(
+        "bank",
+        [
+            [
+                "2026-08-07",
+                "UPI-P VYDEHI",
+                "",
+                "42000.00",
+                "Reversal",
+                "REVIEW: high-value credit — verify category",
+                "bank-hdfc-karti",
+            ],
+            [
+                "2026-08-08",
+                "SALARY REF",
+                "",
+                "1000.00",
+                "Income:Salary",
+                "",
+                "bank-hdfc-karti",
+            ],
+        ],
+    )
+
+    monkeypatch.setattr(
+        "plugins.telegram_bot.bot.RETIRED_CATEGORIES", ["Income:Mini's Kitchen"]
+    )
+    state_path = str(tmp_path / "bot_state.json")
+    triage_path = str(tmp_path / "pending_triage.json")
+    settings_path = tmp_path / "bot_settings.json"
+    settings_path.write_text(json.dumps({"enabled": True}))
+
+    added = {
+        "cc": [
+            {
+                "date": datetime.date(2026, 8, 1),
+                "description": "HOLIDAY INN EXPRESS",
+                "amount": -91000.0,
+                "category": "Expense:Dining",
+                "account": "cc-hdfc-infiniametal",
+                "remarks": "REVIEW: high-value spend — verify category",
+            },
+            {
+                "date": datetime.date(2026, 8, 2),
+                "description": "GYFTR VIA SMARTBUY",
+                "amount": -30826.0,
+                "category": "Expense:Household",
+                "account": "cc-hdfc-infiniametal",
+                "remarks": "addon:Partner; REVIEW: high-value spend — verify category",
+            },
+            {
+                "date": datetime.date(2026, 8, 3),
+                "description": "PHARMEASY VIA SMARTBUY",
+                "amount": -11386.0,
+                "category": "Expense:Medical",
+                "account": "cc-hdfc-infiniametal",
+                "remarks": "REVIEW: mixed-category merchant — verify/split",
+            },
+        ],
+        "bank": [
+            {
+                "date": datetime.date(2026, 8, 7),
+                "description": "UPI-P VYDEHI",
+                "amount": 42000.0,
+                "category": "Reversal",
+                "account": "bank-hdfc-karti",
+                "remarks": "REVIEW: high-value credit — verify category",
+            }
+        ],
+    }
+
+    events: list[dict[str, Any]] = [
+        {"seq": 1, "event_type": "message", "sender_id": "111", "text": "/triage"},
+        # Validation rejections (register_candidates orders bank=#1, cc=#2..#4)
+        {
+            "seq": 2,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/fix 2 Income:Mini's Kitchen",
+        },
+        {
+            "seq": 3,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/fix 2 Bogus:Category",
+        },
+        {
+            "seq": 4,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 3 10000 Expense:Household 1000 Expense:Gifts",
+        },
+        # Valid /fix with multi-word category (case-insensitive)
+        {
+            "seq": 5,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/fix 2 life event",
+        },
+        # Valid debit /split preserving addon:Partner + original row amount/category
+        {
+            "seq": 6,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 3 20000 Expense:Household 10826 Expense:Gifts",
+        },
+        # Valid /ok
+        {"seq": 7, "event_type": "message", "sender_id": "111", "text": "/ok 4"},
+        # Valid credit /split
+        {
+            "seq": 8,
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 1 21000 Vacation:Lodging 21000 Reversal",
+        },
+        # Already-resolved rejection
+        {"seq": 9, "event_type": "message", "sender_id": "111", "text": "/ok 2"},
+    ]
+    sent: list[dict[str, Any]] = []
+    acked: list[int] = []
+
+    def _chat_handler(req: dict[str, Any]) -> dict[str, Any]:
+        op = req.get("op")
+        if op == "register_channel":
+            return {"ok": True}
+        if op == "pull_events":
+            after = int(req.get("after_seq", 0))
+            return {"ok": True, "events": [e for e in events if e["seq"] > after]}
+        if op == "send_message":
+            sent.append({"channel": req["channel"], "text": req["text"]})
+            return {"ok": True}
+        if op == "ack_event":
+            acked.append(int(req["seq"]))
+            return {"ok": True}
+        return {"ok": False, "error": f"unexpected op {op}"}
+
+    sock_path = tmp_path / "chat.sock"
+    srv = _LocalUnixChatServer(sock_path, _chat_handler)
+    try:
+        client = ChatSocketClient(socket_path=sock_path)
+        alerted = send_triage_digest(
+            added,
+            state_path=triage_path,
+            settings_path=str(settings_path),
+            chat_client=client,
+        )
+        assert alerted == 4
+
+        bot = TelegramCashBot(
+            ds,
+            SETTINGS,
+            state_path,
+            chat_client=client,
+            addon_cards={},
+            triage_state_path=triage_path,
+        )
+        assert bot.run_once() == 0  # triage commands don't count as cash entries
+        assert acked == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    finally:
+        srv.close()
+
+    replies = [m["text"] for m in sent]
+    assert "#1 [BANK]" in replies[0] and "#4 [CC]" in replies[0]
+    assert "Open triage items (4):" in replies[1]
+    assert "retired" in replies[2].lower()
+    assert "Unknown category" in replies[3]
+    assert "does not match" in replies[4]
+    assert "✓ #2 updated: Expense:Dining → Life Event" in replies[5]
+    assert "✓ #3 split posted" in replies[6]
+    assert "✓ #4 accepted as Expense:Medical" in replies[7]
+    assert "✓ #1 split posted" in replies[8]
+    assert "already resolved" in replies[9]
+
+    cc_rows = ds.get_transaction_log_data("cc")
+    assert cc_rows[1][4] == "Life Event" and cc_rows[1][5] == ""
+    # Original GyFTR amount/category untouched; addon:Partner preserved, REVIEW cleared
+    assert cc_rows[2][2] == "30826.00"
+    assert cc_rows[2][4] == "Expense:Household"
+    assert cc_rows[2][5] == "addon:Partner"
+    assert cc_rows[3][4] == "Expense:Medical" and cc_rows[3][5] == ""
+
+    bank_rows = ds.get_transaction_log_data("bank")
+    assert bank_rows[1][3] == "42000.00"
+    assert bank_rows[1][4] == "Reversal"
+    assert bank_rows[1][5] == ""
+
+    cash_rows = ds.get_cash_log_data()
+    # 2 rows for debit split #2 (Expense:Gifts DR 10826, Expense:Household CR 10826)
+    # 2 rows for credit split #4 (Vacation:Lodging CR 21000, Reversal DR 21000)
+    assert len(cash_rows) == 4
+    sum_dr = sum(float(r[2]) for r in cash_rows if r[2])
+    sum_cr = sum(float(r[3]) for r in cash_rows if r[3])
+    assert abs(sum_dr - sum_cr) < 1e-6
+
+
+def test_triage_row_verification_refuses_mismatch(tmp_path):
+    from src.csv_data_source import CSVDataSource
+    from src.triage import TriageStore
+
+    ds = CSVDataSource(str(tmp_path / "db"))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-08-01",
+                "OTHER MERCHANT",
+                "999.00",
+                "",
+                "Expense:Dining",
+                "REVIEW: x",
+                "cc-hdfc-infiniametal",
+            ]
+        ],
+    )
+    triage_path = str(tmp_path / "pending_triage.json")
+    store = TriageStore(triage_path)
+    store.register_candidates(
+        {
+            "bank": [],
+            "cc": [
+                {
+                    "date": datetime.date(2026, 8, 1),
+                    "description": "HOLIDAY INN EXPRESS",
+                    "amount": -91000.0,
+                    "category": "Expense:Dining",
+                    "account": "cc-hdfc-infiniametal",
+                    "remarks": "REVIEW: high-value spend",
+                }
+            ],
+        }
+    )
+    client = FakeChatClient()
+    bot = TelegramCashBot(
+        ds,
+        SETTINGS,
+        str(tmp_path / "state.json"),
+        chat_client=client,  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=triage_path,
+    )
+    bot.process_message({"event_type": "message", "sender_id": "111", "text": "/ok 1"})
+    assert "Could not verify row" in client.sent[-1]["text"]
+    assert store.get_item(1)["status"] == "open"

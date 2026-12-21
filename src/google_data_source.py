@@ -265,6 +265,53 @@ class GoogleDataSource(DataSourceInterface):
         return updated
 
     @retry_on_gcp_error()
+    def update_transaction_cells(
+        self,
+        log_type: str,
+        updates: List[Tuple[int, Optional[str], Optional[str]]],
+    ) -> int:
+        """Write column F (Category) and/or column G (Remarks) in one RAW batchUpdate."""
+        if not updates:
+            return 0
+        sheet_name = (
+            BANK_TRANSACTIONS_SHEET_NAME
+            if log_type == "bank"
+            else CC_TRANSACTIONS_SHEET_NAME
+        )
+        data: List[Dict[str, Any]] = []
+        for row_index, category, remarks in updates:
+            if category is not None:
+                data.append(
+                    {
+                        "range": f"{sheet_name}!F{row_index + 3}",
+                        "values": [[category]],
+                    }
+                )
+            if remarks is not None:
+                data.append(
+                    {
+                        "range": f"{sheet_name}!G{row_index + 3}",
+                        "values": [[remarks]],
+                    }
+                )
+        if not data:
+            return 0
+        result = (
+            self.sheets_service.spreadsheets()
+            .values()
+            .batchUpdate(
+                spreadsheetId=TRANSACTIONS_SHEET_ID,
+                body={"valueInputOption": "RAW", "data": data},
+            )
+            .execute()
+        )
+        updated = int(result.get("totalUpdatedCells", 0))
+        logger.info(
+            f"Successfully updated {updated} cell(s) in {log_type} log ({sheet_name})."
+        )
+        return updated
+
+    @retry_on_gcp_error()
     def get_first_sheet_name_from_file(self, file_id: str) -> Optional[str]:
         """Gets the name (title) of the first visible sheet in a spreadsheet file."""
         spreadsheet_metadata = (

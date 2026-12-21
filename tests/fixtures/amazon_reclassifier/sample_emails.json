@@ -1,0 +1,74 @@
+[
+  {
+    "id": "msg-order-multi",
+    "internalDate": "1794681000000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <auto-confirm@amazon.in>"},
+        {"name": "Subject", "value": "Ordered: \"Aveeno Baby...\" and 3 more items"},
+        {"name": "Date", "value": "Sat, 14 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Your Orders\nOrdered\nOrder #\n405-1111111-1111111\n* Aveeno Baby Dermexa Moisturising Cream 100g\n  Quantity: 2\n  680 INR\n* Friends Adult Diapers Overnight (Pack of 10)\n  Quantity: 1\n  520 INR\nTotal\n1880 INR\nOrder #\n405-2222222-2222222\n* Optimum Nutrition Whey Protein Gold Standard 1kg\n  Quantity: 1\n  3200 INR\n* Pistaa's Women Cotton Kurta Set\n  Quantity: 1\n  1499 INR\nTotal\n0 INR\n"
+    }
+  },
+  {
+    "id": "msg-order-dup",
+    "internalDate": "1794681000000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <auto-confirm@amazon.in>"},
+        {"name": "Subject", "value": "Ordered: \"Aveeno Baby...\""},
+        {"name": "Date", "value": "Sat, 14 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Order #\n405-1111111-1111111\n* Aveeno Baby Dermexa Moisturising Cream 100g\n  Quantity: 2\n  680 INR\n"
+    }
+  },
+  {
+    "id": "msg-cancel",
+    "internalDate": "1794767400000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <order-update@amazon.in>"},
+        {"name": "Subject", "value": "Item cancelled successfully: \"Aveeno Baby...\""},
+        {"name": "Date", "value": "Sun, 15 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Your items were cancelled\nOrder #\nView order details\nhttps://www.amazon.in/your-orders/order-details?orderID=405-1111111-1111111&ref_=p_btn\n* Aveeno Baby Dermexa Moisturising Cream 100g\n  Quantity: 1\n  680 INR\n"
+    }
+  },
+  {
+    "id": "msg-fresh-and-ambig",
+    "internalDate": "1795199400000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <auto-confirm@amazon.in>"},
+        {"name": "Subject", "value": "Ordered: \"Amazon Fresh\" grocery basket and 1 more"},
+        {"name": "Date", "value": "Fri, 20 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Amazon Fresh Order\nOrder #\n405-3333333-3333333\n* Organic Banana Robusta 1 kg\n  Quantity: 1\n  95 INR\nTotal\n95 INR\n"
+    }
+  },
+  {
+    "id": "msg-ambig-item",
+    "internalDate": "1795285800000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <auto-confirm@amazon.in>"},
+        {"name": "Subject", "value": "Ordered: \"Zenvora Acoustic Foam Panel\""},
+        {"name": "Date", "value": "Sat, 21 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Order #\n405-4444444-4444444\n* Zenvora Acoustic Foam Panel Pack of 6\n  Quantity: 1\n  899 INR\nTotal\n0 INR\n"
+    }
+  },
+  {
+    "id": "msg-life-event",
+    "internalDate": "1795372200000",
+    "payload": {
+      "headers": [
+        {"name": "From", "value": "\"Amazon.in\" <auto-confirm@amazon.in>"},
+        {"name": "Subject", "value": "Ordered: \"Silk Wedding Ensemble\""},
+        {"name": "Date", "value": "Sun, 22 Nov 2026 18:30:00 +0000"}
+      ],
+      "plain_text": "Order #\n405-5555555-5555555\n* Banarasi Silk Wedding Saree Grand Zari\n  Quantity: 1\n  12500 INR\nTotal\n12500 INR\n"
+    }
+  }
+]

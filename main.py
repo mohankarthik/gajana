@@ -277,6 +277,20 @@ def run_normal_mode(
                 f"Failed to send add-on Telegram notification: {redact_telegram_token(e)}"
             )
 
+    # Send interactive triage digest for newly booked REVIEW rows (Google Sheets only)
+    if isinstance(processor.data_source, GoogleDataSource) and any(
+        "review:" in str(t.get("remarks", "")).lower()
+        for t in added_by_type.get("bank", []) + added_by_type.get("cc", [])
+    ):
+        try:
+            from src.triage import send_triage_digest
+
+            send_triage_digest(added_by_type)
+        except Exception as e:
+            logger.warning(
+                f"Failed to send triage digest notification: {redact_telegram_token(e)}"
+            )
+
     logger.info(
         f"Normal mode finished. Added {all_new_txns_added_count} new transactions."
     )

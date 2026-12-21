@@ -1,0 +1,12 @@
+{
+  "prompt_schema_sha256": "974c3b1a76dbb20831d3a7ecfa8493041300efcf9d4e7d2f579fcad114767e1c",
+  "recorded_model": "gemini-4-hydrogen-high",
+  "items_response": {
+    "items": [
+      {
+        "i": 0,
+        "category": "Expense:Household"
+      }
+    ]
+  }
+}

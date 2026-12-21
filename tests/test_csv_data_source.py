@@ -274,3 +274,81 @@ def test_update_transaction_categories_out_of_range_is_skipped(temp_csv_dir):
 
     assert ds.update_transaction_categories("cc", [(5, "Expense:Fuel")]) == 0
     assert ds.get_transaction_log_data("cc")[1][4] == "Uncategorized"
+
+
+def test_cash_log_lazy_create_and_append(temp_csv_dir):
+    from src.csv_data_source import CASH_SHEET_COLUMNS
+
+    ds = CSVDataSource(temp_csv_dir)
+    cash_path = ds._get_cash_log_path()
+    assert not os.path.exists(cash_path)
+    assert ds.get_cash_log_data() == []
+
+    # Empty append must not create the file lazily.
+    ds.append_cash_rows([])
+    assert not os.path.exists(cash_path)
+
+    rows = [
+        [
+            "2026-11-30",
+            "Amazon reclass: Expense:Baby",
+            "1200.00",
+            "",
+            "Expense:Baby",
+            "m1",
+        ],
+        [
+            "2026-11-30",
+            "Amazon reclass offset",
+            "",
+            "1200.00",
+            "Expense:Household",
+            "m2",
+        ],
+    ]
+    ds.append_cash_rows(rows)
+    assert os.path.exists(cash_path)
+    assert ds.get_cash_log_data() == rows
+
+    with open(cash_path, "r", encoding="utf-8") as f:
+        header = next(csv.reader(f))
+    assert header == CASH_SHEET_COLUMNS
+
+
+def test_update_transaction_cells_csv(temp_csv_dir):
+    ds = CSVDataSource(temp_csv_dir)
+    ds.write_transactions_to_log(
+        "bank",
+        [
+            [
+                "2026-07-01",
+                "A",
+                "100.00",
+                "",
+                "Expense:Dining",
+                "REVIEW: bad",
+                "bank-axis-primary",
+            ],
+            [
+                "2026-07-02",
+                "B",
+                "200.00",
+                "",
+                "Expense:Household",
+                "addon:P; REVIEW: hi",
+                "bank-axis-primary",
+            ],
+        ],
+    )
+    assert ds.update_transaction_cells("bank", []) == 0
+    assert ds.update_transaction_cells("bank", [(99, "Life Event", "")]) == 0
+    updated = ds.update_transaction_cells(
+        "bank",
+        [(0, "Vacation:Lodging", ""), (1, None, "addon:P")],
+    )
+    assert updated == 3
+    rows = ds.get_transaction_log_data("bank")
+    assert rows[1][4] == "Vacation:Lodging"
+    assert rows[1][5] == ""
+    assert rows[2][4] == "Expense:Household"
+    assert rows[2][5] == "addon:P"

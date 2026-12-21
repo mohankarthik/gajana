@@ -13,6 +13,9 @@ from src.constants import (
     CC_TRANSACTIONS_SHEET_NAME,
     EXPECTED_SHEET_COLUMNS,
 )
+from src.settings import CASH_TRANSACTIONS_SHEET_NAME
+
+CASH_SHEET_COLUMNS = ["Date", "Description", "Debit", "Credit", "Category", "Remarks"]
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +230,56 @@ class CSVDataSource(DataSourceInterface):
             return 0
         return updated
 
+    def update_transaction_cells(
+        self,
+        log_type: str,
+        updates: List[Tuple[int, Optional[str], Optional[str]]],
+    ) -> int:
+        """Atomically update Category and/or Remarks cells on the local CSV log."""
+        if not updates:
+            return 0
+        path = self._get_log_path(log_type)
+        if not os.path.exists(path):
+            self.logger.warning(f"No log to update at {path}")
+            return 0
+        with open(path, "r", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        if not rows:
+            return 0
+        header, data = rows[0], rows[1:]
+        cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
+        rem_col = EXPECTED_SHEET_COLUMNS.index("Remarks")
+        needed_len = max(cat_col, rem_col) + 1
+        updated_cells = 0
+        for row_index, category, remarks in updates:
+            if not 0 <= row_index < len(data):
+                self.logger.warning(f"Row index {row_index} out of range; skipped.")
+                continue
+            row = data[row_index]
+            if len(row) < needed_len:
+                row.extend([""] * (needed_len - len(row)))
+            if category is not None:
+                row[cat_col] = category
+                updated_cells += 1
+            if remarks is not None:
+                row[rem_col] = remarks
+                updated_cells += 1
+        if updated_cells == 0:
+            return 0
+        tmp_path = f"{path}.tmp"
+        try:
+            with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(data)
+            os.replace(tmp_path, path)
+        except Exception as e:
+            self.logger.error(f"Error writing {path}: {e}")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return 0
+        return updated_cells
+
     def get_first_sheet_name_from_file(self, file_id: str) -> Optional[str]:
         """For CSV, we just return the filename or a dummy value."""
         return "Sheet1"
@@ -241,3 +294,32 @@ class CSVDataSource(DataSourceInterface):
         self.logger.debug(f"Downloading/reading local file bytes: {file_path}")
         with open(file_path, "rb") as f:
             return f.read()
+
+    # --- Cash ledger (lazy; created only on append) -------------------------
+    def _get_cash_log_path(self) -> str:
+        return os.path.join(self.root_path, f"{CASH_TRANSACTIONS_SHEET_NAME}.csv")
+
+    def get_cash_log_data(self) -> List[List[Any]]:
+        """Return data rows (header excluded) from the local Cash Transactions CSV."""
+        path = self._get_cash_log_path()
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            return rows[1:] if len(rows) > 1 else []
+        except Exception as e:
+            self.logger.error(f"Error reading cash log {path}: {e}")
+            return []
+
+    def append_cash_rows(self, data_values: List[List[Any]]) -> None:
+        """Append rows (B:G schema) to the local Cash Transactions CSV, creating it lazily."""
+        if not data_values:
+            return
+        path = self._get_cash_log_path()
+        needs_header = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if needs_header:
+                writer.writerow(CASH_SHEET_COLUMNS)
+            writer.writerows(data_values)

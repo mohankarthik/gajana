@@ -27,6 +27,11 @@ Groceries 640 yesterday                               -> dated yesterday
 Rent 12000 2026-07-01                                 -> explicit date
 /undo                 remove the last entry
 /addon                add-on card spend and settlement
+/triage               list open REVIEW triage items
+/ok <id>              accept current category and clear REVIEW remark
+/fix <id> <category>  update Category (col F) after live row check and clear REVIEW
+/split <id> <amt1> <cat1> <amt2> <cat2> ...
+                      post idempotent zero-sum reclass to Cash Transactions
 ```
 
 A leading `+`, or a first word like `atm` / `received` / `deposit` / `refund`,

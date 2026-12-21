@@ -32,8 +32,22 @@ from src.chat_client import (
     ChatSocketClient,
     ChatSocketError,
 )
-from src.constants import ADDON_CARDS, DEFAULT_CATEGORY, TRANSACTIONS_SHEET_ID
+from src.constants import (
+    ADDON_CARDS,
+    DEFAULT_CATEGORY,
+    EXPECTED_SHEET_COLUMNS,
+    RETIRED_CATEGORIES,
+    TRANSACTIONS_SHEET_ID,
+)
 from src.llm_client import LLMClient, LLMGatewayError
+from src.triage import (
+    TriageStore,
+    find_verified_sheet_row,
+    format_triage_item_line,
+    strip_review_remarks,
+)
+
+TRIAGE_SPLIT_MARKER_PREFIX = "auto:triage-split"
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +218,38 @@ def _validate_voice_entry_payload(
     return ParsedEntry(description, amount, is_credit, entry_date)
 
 
+def parse_split_args(args: str) -> Optional[tuple[int, list[tuple[float, str]]]]:
+    """Parse ``<id> <amt1> <cat1> <amt2> <cat2> ...`` preserving multi-word categories."""
+    m = re.match(r"^\s*(\d+)\s+(.+)$", str(args or "").strip())
+    if not m:
+        return None
+    item_id = int(m.group(1))
+    rest = m.group(2).strip()
+    leg_re = re.compile(
+        r"(?:₹\s*)?(\d[\d,]*(?:\.\d+)?)\s+(.+?)(?=\s+(?:₹\s*)?\d[\d,]*(?:\.\d+)?\s+|$)"
+    )
+    matches = list(leg_re.finditer(rest))
+    if not matches or matches[0].start() != 0:
+        return None
+    legs: list[tuple[float, str]] = []
+    pos = 0
+    for lm in matches:
+        if rest[pos : lm.start()].strip():
+            return None
+        pos = lm.end()
+        try:
+            amt = float(lm.group(1).replace(",", ""))
+        except ValueError:
+            return None
+        cat = lm.group(2).strip()
+        if not math.isfinite(amt) or amt <= 0 or not cat:
+            return None
+        legs.append((round(amt, 2), cat))
+    if rest[pos:].strip() or len(legs) < 2:
+        return None
+    return item_id, legs
+
+
 def parse_voice_entry(
     text: str,
     *,
@@ -265,6 +311,7 @@ class TelegramCashBot:
         addon_cards: Optional[dict[str, Any]] = None,
         channel: str = CHANNEL,
         llm_client: Optional[LLMClient] = None,
+        triage_state_path: Optional[str] = None,
     ) -> None:
         cfg = settings or {}
         self.ds = data_source
@@ -297,6 +344,10 @@ class TelegramCashBot:
             else ADDON_CARDS or cfg.get("addon_cards") or {}
         )
         self.state = self._load_state()
+        self.triage_store = TriageStore(
+            triage_state_path
+            or os.path.join(os.path.dirname(state_path) or ".", "pending_triage.json")
+        )
         self._llm_client: Optional[LLMClient] = llm_client
         self._last_backend_error: Optional[str] = None
         self._suppress_error_replies: bool = False
@@ -577,6 +628,279 @@ class TelegramCashBot:
         )
         return True
 
+    # --- Triage & split commands ---------------------------------------------
+    def _allowed_triage_categories(self) -> dict[str, str]:
+        """Map lowercase canonical category names from matchers + ledger history,
+        excluding Uncategorized and retired categories."""
+        retired = {c.strip().lower() for c in RETIRED_CATEGORIES if c and c.strip()}
+        allowed: dict[str, str] = {}
+
+        def _add(raw_cat: Any) -> None:
+            c = str(raw_cat or "").strip()
+            cl = c.lower()
+            if not c or cl == DEFAULT_CATEGORY.lower() or cl in retired:
+                return
+            allowed.setdefault(cl, c)
+
+        try:
+            for m in Categorizer().matchers:
+                _add(m.get("category"))
+        except Exception as e:
+            logger.debug(f"Could not load matcher categories for triage: {e}")
+
+        cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
+        for sheet in ("bank", "cc"):
+            try:
+                rows = self.ds.get_transaction_log_data(sheet)
+                for r in rows[1:]:
+                    if len(r) > cat_col:
+                        _add(r[cat_col])
+            except Exception as e:
+                logger.debug(f"Could not read {sheet} categories for triage: {e}")
+
+        try:
+            for r in self._read_cash_rows():
+                if len(r) > 4:
+                    _add(r[4])
+        except Exception as e:
+            logger.debug(f"Could not read cash categories for triage: {e}")
+
+        return allowed
+
+    def _resolve_triage_category(self, raw_cat: str) -> tuple[Optional[str], str]:
+        cleaned = raw_cat.strip()
+        if not cleaned:
+            return None, "Category cannot be empty."
+        retired = {c.strip().lower() for c in RETIRED_CATEGORIES if c and c.strip()}
+        if cleaned.lower() in retired:
+            return None, f"Category '{cleaned}' is retired and cannot be used."
+        if cleaned.lower() == DEFAULT_CATEGORY.lower():
+            return None, f"Cannot assign '{DEFAULT_CATEGORY}' via triage."
+        allowed = self._allowed_triage_categories()
+        canon = allowed.get(cleaned.lower())
+        if not canon:
+            return None, f"Unknown category '{cleaned}'."
+        return canon, ""
+
+    def _read_cash_rows(self) -> list[list[Any]]:
+        if hasattr(self.ds, "get_cash_log_data"):
+            return list(self.ds.get_cash_log_data())
+        return list(
+            self.ds.get_sheet_data(TRANSACTIONS_SHEET_ID, CASH_SHEET_NAME, "B3:G")
+        )
+
+    def _append_cash_rows(self, rows: list[list[Any]]) -> None:
+        if not rows:
+            return
+        if hasattr(self.ds, "append_cash_rows"):
+            self.ds.append_cash_rows(rows)
+            return
+        if not self.sheets:
+            raise RuntimeError("No cash ledger writer available on data_source")
+        self.sheets.spreadsheets().values().append(
+            spreadsheetId=TRANSACTIONS_SHEET_ID,
+            range=f"'{CASH_SHEET_NAME}'!B:G",
+            valueInputOption="USER_ENTERED",
+            insertDataOption="INSERT_ROWS",
+            body={"values": rows},
+        ).execute()
+
+    def _handle_triage_list(self) -> None:
+        open_items = self.triage_store.list_open()
+        if not open_items:
+            self.send_message("No open triage items.")
+            return
+        lines = [f"Open triage items ({len(open_items)}):"]
+        lines.extend(format_triage_item_line(it) for it in open_items)
+        lines.append(
+            "Reply: /fix <id> <cat> | /split <id> <amt1> <cat1> <amt2> <cat2> ... | /ok <id>"
+        )
+        self.send_message("\n".join(lines))
+
+    def _lookup_open_triage_item(
+        self, item_id: int
+    ) -> tuple[Optional[dict[str, Any]], Optional[tuple[int, list[Any]]]]:
+        item = self.triage_store.get_item(item_id)
+        if item is None:
+            self.send_message(f"Unknown triage item #{item_id}.")
+            return None, None
+        if item.get("status") != "open":
+            self.send_message(f"Triage item #{item_id} is already resolved.")
+            return None, None
+        match = find_verified_sheet_row(self.ds, item)
+        if match is None:
+            self.send_message(
+                f"✗ Could not verify row for #{item_id} in {item['sheet']} sheet "
+                "(date/amount/description mismatch). Check sheet manually."
+            )
+            return None, None
+        return item, match
+
+    def _handle_triage_ok(self, args: str) -> None:
+        if not args.strip().isdigit():
+            self.send_message("Usage: /ok <id>")
+            return
+        item_id = int(args.strip())
+        try:
+            item, match = self._lookup_open_triage_item(item_id)
+            if item is None or match is None:
+                return
+            row_idx, row = match
+            cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
+            rem_col = EXPECTED_SHEET_COLUMNS.index("Remarks")
+            cur_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
+            cur_rem = row[rem_col] if len(row) > rem_col else ""
+            cleaned_rem = strip_review_remarks(cur_rem)
+            self.ds.update_transaction_cells(
+                item["sheet"], [(row_idx, None, cleaned_rem)]
+            )
+            self.triage_store.resolve(item_id, f"ok:{cur_cat}")
+            self.send_message(
+                f"✓ #{item_id} accepted as {cur_cat or DEFAULT_CATEGORY} (REVIEW cleared)."
+            )
+        except Exception as e:
+            logger.warning(f"Failed to handle /ok {args!r}: {e}")
+            self._record_backend_error(
+                f"Could not update triage item #{item_id} right now; please retry."
+            )
+
+    def _handle_triage_fix(self, args: str) -> None:
+        parts = args.strip().split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            self.send_message("Usage: /fix <id> <category>")
+            return
+        item_id = int(parts[0])
+        raw_cat = parts[1].strip()
+        try:
+            canon_cat, err = self._resolve_triage_category(raw_cat)
+            if canon_cat is None:
+                self.send_message(f"✗ {err}")
+                return
+            item, match = self._lookup_open_triage_item(item_id)
+            if item is None or match is None:
+                return
+            row_idx, row = match
+            cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
+            rem_col = EXPECTED_SHEET_COLUMNS.index("Remarks")
+            old_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
+            cur_rem = row[rem_col] if len(row) > rem_col else ""
+            cleaned_rem = strip_review_remarks(cur_rem)
+            self.ds.update_transaction_cells(
+                item["sheet"], [(row_idx, canon_cat, cleaned_rem)]
+            )
+            self.triage_store.resolve(item_id, f"fix:{canon_cat}")
+            self.send_message(
+                f"✓ #{item_id} updated: {old_cat or DEFAULT_CATEGORY} → {canon_cat} (REVIEW cleared)."
+            )
+        except Exception as e:
+            logger.warning(f"Failed to handle /fix {args!r}: {e}")
+            self._record_backend_error(
+                f"Could not fix triage item #{item_id} right now; please retry."
+            )
+
+    def _handle_triage_split(self, args: str) -> None:
+        parsed = parse_split_args(args)
+        if parsed is None:
+            self.send_message("Usage: /split <id> <amt1> <cat1> <amt2> <cat2> ...")
+            return
+        item_id, raw_legs = parsed
+        try:
+            resolved_legs: list[tuple[float, str]] = []
+            for amt, raw_cat in raw_legs:
+                canon_cat, err = self._resolve_triage_category(raw_cat)
+                if canon_cat is None:
+                    self.send_message(f"✗ {err}")
+                    return
+                resolved_legs.append((amt, canon_cat))
+
+            item, match = self._lookup_open_triage_item(item_id)
+            if item is None or match is None:
+                return
+            row_idx, row = match
+            cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
+            rem_col = EXPECTED_SHEET_COLUMNS.index("Remarks")
+            date_col = EXPECTED_SHEET_COLUMNS.index("Date")
+            desc_col = EXPECTED_SHEET_COLUMNS.index("Description")
+            dr_col = EXPECTED_SHEET_COLUMNS.index("Debit")
+            cr_col = EXPECTED_SHEET_COLUMNS.index("Credit")
+            orig_cat = str(row[cat_col]).strip() if len(row) > cat_col else ""
+            orig_rem = row[rem_col] if len(row) > rem_col else ""
+            orig_date = str(row[date_col]).strip()
+            orig_desc = str(row[desc_col]).strip()
+            orig_amt = _to_float(row[cr_col]) - _to_float(row[dr_col])
+
+            legs_total = round(sum(a for a, _ in resolved_legs), 2)
+            if abs(legs_total - abs(orig_amt)) > 0.05:
+                self.send_message(
+                    f"✗ Split total ₹{legs_total:,.2f} does not match "
+                    f"transaction amount ₹{abs(orig_amt):,.2f}."
+                )
+                return
+
+            existing_cash = self._read_cash_rows()
+            marker_prefix = f"{TRIAGE_SPLIT_MARKER_PREFIX}:{item_id}:"
+            already_journaled = any(
+                len(r) >= 6 and marker_prefix in str(r[5]) for r in existing_cash
+            )
+
+            moved_by_cat: dict[str, float] = {}
+            for amt, cat in resolved_legs:
+                if cat.lower() == orig_cat.lower():
+                    continue
+                moved_by_cat[cat] = round(moved_by_cat.get(cat, 0.0) + amt, 2)
+
+            rows_to_append: list[list[Any]] = []
+            if not already_journaled and moved_by_cat:
+                total_moved = round(sum(moved_by_cat.values()), 2)
+                is_debit = orig_amt < 0
+                for cat, amt in sorted(moved_by_cat.items()):
+                    dr = f"{amt:.2f}" if is_debit else ""
+                    cr = "" if is_debit else f"{amt:.2f}"
+                    rows_to_append.append(
+                        [
+                            orig_date,
+                            f"Split #{item_id}: {orig_desc[:40]} → {cat}",
+                            dr,
+                            cr,
+                            cat,
+                            f"{marker_prefix}{cat}",
+                        ]
+                    )
+                off_dr = "" if is_debit else f"{total_moved:.2f}"
+                off_cr = f"{total_moved:.2f}" if is_debit else ""
+                rows_to_append.append(
+                    [
+                        orig_date,
+                        f"Split #{item_id} offset (from {orig_cat})",
+                        off_dr,
+                        off_cr,
+                        orig_cat,
+                        f"{marker_prefix}offset",
+                    ]
+                )
+                sum_dr = sum(float(r[2]) for r in rows_to_append if r[2])
+                sum_cr = sum(float(r[3]) for r in rows_to_append if r[3])
+                assert (
+                    abs(sum_dr - sum_cr) < 1e-6
+                ), f"Split zero-sum violated: dr={sum_dr:.2f}, cr={sum_cr:.2f}"
+                self._append_cash_rows(rows_to_append)
+
+            cleaned_rem = strip_review_remarks(orig_rem)
+            self.ds.update_transaction_cells(
+                item["sheet"], [(row_idx, None, cleaned_rem)]
+            )
+            summary = ", ".join(f"{cat} ₹{amt:,.2f}" for amt, cat in resolved_legs)
+            self.triage_store.resolve(item_id, f"split:{summary}")
+            self.send_message(
+                f"✓ #{item_id} split posted (zero-sum in Cash Transactions; "
+                f"original row preserved, REVIEW cleared): {summary}."
+            )
+        except Exception as e:
+            logger.warning(f"Failed to handle /split {args!r}: {e}")
+            self._record_backend_error(
+                f"Could not split triage item #{item_id} right now; please retry."
+            )
+
     def _handle_entry(
         self,
         text: str,
@@ -668,13 +992,23 @@ class TelegramCashBot:
             self._handle_undo()
         elif cmd in ("/addon",):
             self._handle_addon(args)
+        elif cmd in ("/triage",):
+            self._handle_triage_list()
+        elif cmd in ("/ok",):
+            self._handle_triage_ok(args)
+        elif cmd in ("/fix",):
+            self._handle_triage_fix(args)
+        elif cmd in ("/split",):
+            self._handle_triage_split(args)
         elif cmd in ("/start", "/help"):
             self.send_message(
                 "Log cash: e.g. `Coffee 250` (spend) or `+2000 ATM` (cash in). "
                 "You can also send a voice note (English or Tanglish) to log cash entries. "
                 "Add `yesterday` or `YYYY-MM-DD` for a past date. /undo removes "
                 "the last entry. /addon shows add-on card spend and settlement; "
-                "/addon all for full overview."
+                "/addon all for full overview. "
+                "Triage: /triage, /ok <id>, /fix <id> <category>, "
+                "/split <id> <amt1> <cat1> <amt2> <cat2> ..."
             )
         elif text.startswith("/"):
             return False  # unknown command -> ignore
