@@ -118,16 +118,18 @@ class AmazonReclassifier:
         order_groups: dict[str, list[AmazonItem]] = defaultdict(list)
         for it in items:
             order_groups[it.order_id].append(it)
-        order_meta: dict[str, tuple[Any, float]] = {}
+        order_meta: dict[str, tuple[Any, tuple[float, ...]]] = {}
         for oid, grp in order_groups.items():
             sum_lines = round(sum(i.line_total for i in grp), 2)
             printed_total = next(
                 (i.order_total for i in grp if i.order_total is not None), None
             )
-            order_meta[oid] = (
-                grp[0].order_date,
-                printed_total if printed_total is not None else sum_lines,
+            cand_totals: tuple[float, ...] = (
+                (sum_lines, printed_total)
+                if printed_total is not None and printed_total != sum_lines
+                else (sum_lines,)
             )
+            order_meta[oid] = (grp[0].order_date, cand_totals)
 
         matched_orders: set[str] = set()
         matched_log: list[tuple[str, str, float]] = []
@@ -143,10 +145,10 @@ class AmazonReclassifier:
             cc_date = txn["date"].date()
             best_oid: Optional[str] = None
             best_score: Optional[tuple[float, int]] = None
-            for oid, (ord_date, ord_total) in order_meta.items():
+            for oid, (ord_date, cand_totals) in order_meta.items():
                 if oid in matched_orders or oid == "unknown":
                     continue
-                diff_amt = abs(cc_mag - ord_total)
+                diff_amt = min(abs(cc_mag - t) for t in cand_totals)
                 diff_days = abs((cc_date - ord_date).days)
                 if (
                     diff_amt <= ORDER_MATCH_AMOUNT_TOL

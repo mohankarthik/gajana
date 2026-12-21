@@ -187,6 +187,87 @@ def test_parse_html_fallback_ignores_delivered_and_comforter_not_fresh():
     }
     assert parse_amazon_email(delivered) == []
 
+    # Order confirmation whose product title says "Refund" / footer mentions "Amazon Fresh"
+    # must stay a normal non-Fresh purchase, NOT a cancellation or Fresh grocery order.
+    refund_title_order = {
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {
+                    "name": "Subject",
+                    "value": 'Ordered: "Cancelled No-Refund Guide Book"',
+                },
+                {"name": "Date", "value": "Tue, 21 Jul 2026 06:29:00 +0000"},
+            ],
+            "plain_text": (
+                "Order #\n405-8888888-1111111\n"
+                "* Cancelled No-Refund Guide Book\n"
+                "  Quantity: 1\n  450 INR\n"
+                "Order #\n405-8888888-2222222\n"
+                "* Ceramic Mug\n  Quantity: 1\n  300 INR\n"
+                "Promo: try Amazon Fresh today\n"
+            ),
+        }
+    }
+    parsed_misc = parse_amazon_email(refund_title_order)
+    assert len(parsed_misc) == 2
+    assert all(not i.is_cancellation for i in parsed_misc)
+    assert parsed_misc[0].is_fresh is False
+
+
+def test_reclassifier_matches_post_cancel_line_sum(tmp_path):
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-11-16",
+                "AMAZON MUMBAI",
+                "1200.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-hdfc-infiniametal",
+            ]
+        ],
+    )
+    items = [
+        AmazonItem(
+            order_id="405-1111111-1111111",
+            order_date=datetime.date(2026, 11, 15),
+            item_name="Aveeno Baby Cream",
+            quantity=1,
+            unit_price=680.0,
+            order_total=1880.0,  # pre-cancel printed total
+        ),
+        AmazonItem(
+            order_id="405-1111111-1111111",
+            order_date=datetime.date(2026, 11, 15),
+            item_name="Friends Adult Diapers",
+            quantity=1,
+            unit_price=520.0,
+            order_total=1880.0,
+        ),
+    ]
+    rec = AmazonReclassifier(
+        ds,
+        classifier=AmazonItemClassifier(
+            cache_path=str(tmp_path / "c.json"), enable_llm=False
+        ),
+    )
+    remaining, matched, _ = rec._exclude_already_booked_orders(
+        items,
+        [
+            {
+                "date": datetime.datetime(2026, 11, 16),
+                "amount": -1200.0,
+                "category": "Expense:Gifts",
+            }
+        ],
+    )
+    assert remaining == []
+    assert matched == [("405-1111111-1111111", "Expense:Gifts", 1200.0)]
+
 
 def test_fetch_amazon_messages_paginates_read_only():
     class _FakeMessages:

@@ -667,7 +667,9 @@ class TelegramCashBot:
 
         return allowed
 
-    def _resolve_triage_category(self, raw_cat: str) -> tuple[Optional[str], str]:
+    def _resolve_triage_category(
+        self, raw_cat: str, allowed: Optional[dict[str, str]] = None
+    ) -> tuple[Optional[str], str]:
         cleaned = raw_cat.strip()
         if not cleaned:
             return None, "Category cannot be empty."
@@ -676,8 +678,8 @@ class TelegramCashBot:
             return None, f"Category '{cleaned}' is retired and cannot be used."
         if cleaned.lower() == DEFAULT_CATEGORY.lower():
             return None, f"Cannot assign '{DEFAULT_CATEGORY}' via triage."
-        allowed = self._allowed_triage_categories()
-        canon = allowed.get(cleaned.lower())
+        cat_map = allowed if allowed is not None else self._allowed_triage_categories()
+        canon = cat_map.get(cleaned.lower())
         if not canon:
             return None, f"Unknown category '{cleaned}'."
         return canon, ""
@@ -805,9 +807,10 @@ class TelegramCashBot:
             return
         item_id, raw_legs = parsed
         try:
+            allowed = self._allowed_triage_categories()
             resolved_legs: list[tuple[float, str]] = []
             for amt, raw_cat in raw_legs:
-                canon_cat, err = self._resolve_triage_category(raw_cat)
+                canon_cat, err = self._resolve_triage_category(raw_cat, allowed=allowed)
                 if canon_cat is None:
                     self.send_message(f"✗ {err}")
                     return
@@ -866,15 +869,16 @@ class TelegramCashBot:
                             f"{marker_prefix}{cat}",
                         ]
                     )
+                off_cat = orig_cat or DEFAULT_CATEGORY
                 off_dr = "" if is_debit else f"{total_moved:.2f}"
                 off_cr = f"{total_moved:.2f}" if is_debit else ""
                 rows_to_append.append(
                     [
                         orig_date,
-                        f"Split #{item_id} offset (from {orig_cat})",
+                        f"Split #{item_id} offset (from {off_cat})",
                         off_dr,
                         off_cr,
-                        orig_cat,
+                        off_cat,
                         f"{marker_prefix}offset",
                     ]
                 )

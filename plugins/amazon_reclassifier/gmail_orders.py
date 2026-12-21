@@ -11,13 +11,13 @@ import json
 import logging
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
-READONLY_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 _ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
@@ -100,8 +100,20 @@ def build_gmail_service(
     creds = Credentials.from_authorized_user_file(token_path, token_scopes)
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
-        with open(token_path, "w", encoding="utf-8") as f:
-            f.write(creds.to_json())
+        token_dir = os.path.dirname(os.path.abspath(token_path)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".token_", suffix=".tmp", dir=token_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(creds.to_json())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, token_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
     if not creds or not creds.valid:
         logger.error(f"Gmail token at {token_path} is invalid.")
         return None
@@ -176,6 +188,8 @@ def _parse_price(raw_a: Optional[str], raw_b: Optional[str]) -> float:
 
 def _is_cancellation_email(headers: dict[str, str], body: str) -> bool:
     sender = headers.get("from", "").lower()
+    if "auto-confirm@amazon.in" in sender:
+        return False
     subject = headers.get("subject", "").lower()
     body_low = body.lower()
     if "return@amazon.in" in sender:
@@ -197,14 +211,17 @@ def parse_amazon_email(msg: dict[str, Any]) -> list[AmazonItem]:
 
     msg_date = _parse_message_date(msg, headers)
     is_cancel = _is_cancellation_email(headers, body)
+    parts = _ORDER_SECTION_SPLIT_RE.split(body)
+    if len(parts) > 1:
+        preamble = parts[0]
+        sections = parts[1:]
+    else:
+        preamble = ""
+        sections = parts
     msg_fresh = bool(
         _FRESH_MARKER_RE.search(headers.get("subject", ""))
-        or _FRESH_MARKER_RE.search(body)
+        or _FRESH_MARKER_RE.search(preamble)
     )
-
-    sections = _ORDER_SECTION_SPLIT_RE.split(body)
-    if len(sections) > 1:
-        sections = sections[1:]
 
     items: list[AmazonItem] = []
     for sec in sections:

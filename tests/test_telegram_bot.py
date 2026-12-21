@@ -2277,3 +2277,85 @@ def test_triage_row_verification_refuses_mismatch(tmp_path):
     bot.process_message({"event_type": "message", "sender_id": "111", "text": "/ok 1"})
     assert "Could not verify row" in client.sent[-1]["text"]
     assert store.get_item(1)["status"] == "open"
+
+
+def test_triage_split_loads_allowed_categories_once(tmp_path, monkeypatch):
+    from src.csv_data_source import CSVDataSource
+    from src.triage import TriageStore
+
+    ds = CSVDataSource(str(tmp_path / "db"))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-08-01",
+                "GYFTR VIA SMARTBUY",
+                "3000.00",
+                "",
+                "Expense:Household",
+                "REVIEW: x",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-02",
+                "REF1",
+                "100.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-08-03",
+                "REF2",
+                "100.00",
+                "",
+                "Expense:Baby",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+        ],
+    )
+    triage_path = str(tmp_path / "pending_triage.json")
+    TriageStore(triage_path).register_candidates(
+        {
+            "bank": [],
+            "cc": [
+                {
+                    "date": datetime.date(2026, 8, 1),
+                    "description": "GYFTR VIA SMARTBUY",
+                    "amount": -3000.0,
+                    "category": "Expense:Household",
+                    "account": "cc-hdfc-infiniametal",
+                    "remarks": "REVIEW: x",
+                }
+            ],
+        }
+    )
+    client = FakeChatClient()
+    bot = TelegramCashBot(
+        ds,
+        SETTINGS,
+        str(tmp_path / "state.json"),
+        chat_client=client,  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=triage_path,
+    )
+    calls = 0
+    orig_allowed = bot._allowed_triage_categories
+
+    def _counting_allowed():
+        nonlocal calls
+        calls += 1
+        return orig_allowed()
+
+    monkeypatch.setattr(bot, "_allowed_triage_categories", _counting_allowed)
+    bot.process_message(
+        {
+            "event_type": "message",
+            "sender_id": "111",
+            "text": "/split 1 1000 Expense:Household 1000 Expense:Gifts 1000 Expense:Baby",
+        }
+    )
+    assert calls == 1
+    assert "✓ #1 split posted" in client.sent[-1]["text"]
