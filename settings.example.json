@@ -34,7 +34,9 @@
       "caterer"
     ],
     "ambiguous_merchant_thresholds": {
-      "pharmeasy": 2000.0
+      "pharmeasy": 2000.0,
+      "gyftr via smartbuy": 5000.0,
+      "gyftr smartbuy": 5000.0
     }
   }
 }

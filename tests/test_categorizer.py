@@ -824,11 +824,25 @@ def test_gyftr_and_medical_credit_rules_override_history():
         ]
     )
 
+    from src.categorizer import AMBIGUOUS_MERCHANT_REMARK
+
     txns = [
         {
             "date": datetime(2026, 8, 1),
             "description": "GYFTR VIA SMARTBUYNEW DELHI",
             "amount": -12413.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 8, 1),
+            "description": "GYFTR VIA SMARTBUYNEW DELHI",
+            "amount": -4000.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 8, 1),
+            "description": "GYFTR SMARTBUY",
+            "amount": -10000.0,
             "account": "cc-hdfc-infiniametal",
         },
         {
@@ -846,10 +860,15 @@ def test_gyftr_and_medical_credit_rules_override_history():
     ]
     cat.categorize(txns)
     assert txns[0]["category"] == "Expense:Household"
-    assert not txns[0].get("remarks")  # < ₹15,000 books quietly for Slice 2
-    assert txns[1]["category"] == "Bills:Groceries"
-    assert txns[2]["category"] == "Expense:Medical"
-    assert not txns[2].get("remarks")  # explicit medical-claim credit exempt
+    assert txns[0]["remarks"] == AMBIGUOUS_MERCHANT_REMARK
+    assert txns[1]["category"] == "Expense:Household"
+    assert not txns[1].get("remarks")  # < ₹5,000 books quietly
+    assert txns[2]["category"] == "Expense:Household"
+    assert txns[2]["remarks"] == AMBIGUOUS_MERCHANT_REMARK
+    assert txns[3]["category"] == "Bills:Groceries"
+    assert not txns[3].get("remarks")  # gyftr com routes cleanly to Groceries
+    assert txns[4]["category"] == "Expense:Medical"
+    assert not txns[4].get("remarks")  # explicit medical-claim credit exempt
 
 
 def test_refund_matcher_respects_protected_income_and_transfer_rules(
@@ -951,7 +970,11 @@ def test_review_guards_thresholds_and_addon_preservation(mock_matchers_file):
             "debit": True,
             "description": ["holiday inn", "grand hotel", "restaurant"],
         },
-        {"category": "Expense:Household", "debit": True, "description": ["gyftr"]},
+        {
+            "category": "Expense:Household",
+            "debit": True,
+            "description": ["gyftr", "ikea home"],
+        },
         {"category": "Expense:Medical", "debit": True, "description": ["pharmeasy"]},
         {"category": "Income:Interest", "debit": False, "description": ["int.pd"]},
         {
@@ -992,13 +1015,20 @@ def test_review_guards_thresholds_and_addon_preservation(mock_matchers_file):
             "amount": -91000.0,
             "account": "cc-hdfc-infiniametal",
         },
-        # 2. High-value Household (GyFTR) >= 15k, preserving addon:Partner
+        # 2. GyFTR SmartBuy >= 5k, preserving addon:Partner (ambiguous merchant remark)
         {
             "date": datetime(2026, 7, 2),
             "description": "GYFTR VIA SMARTBUY",
             "amount": -30826.0,
             "account": "cc-hdfc-infiniametal",
             "remarks": "addon:Partner",
+        },
+        # 2b. High-value non-GyFTR Household >= 15k -> HIGH_VALUE_DEBIT_REMARK
+        {
+            "date": datetime(2026, 7, 2),
+            "description": "IKEA HOME",
+            "amount": -22000.0,
+            "account": "cc-hdfc-infiniametal",
         },
         # 3. High-value non-watched Expense:Medical (non-PharmEasy) -> NOT flagged
         {
@@ -1058,13 +1088,14 @@ def test_review_guards_thresholds_and_addon_preservation(mock_matchers_file):
 
     assert txns[0]["remarks"] == DINING_LODGING_REMARK
     assert txns[1]["remarks"] == HIGH_VALUE_DEBIT_REMARK
-    assert txns[2]["remarks"] == f"addon:Partner; {HIGH_VALUE_DEBIT_REMARK}"
-    assert not txns[3].get("remarks")
-    assert txns[4]["remarks"] == AMBIGUOUS_MERCHANT_REMARK
-    assert not txns[5].get("remarks")
-    assert txns[6]["remarks"] == CORP_REIMBURSE_REMARK
-    assert txns[7]["remarks"] == HIGH_VALUE_CREDIT_REMARK
-    assert not txns[8].get("remarks")
+    assert txns[2]["remarks"] == f"addon:Partner; {AMBIGUOUS_MERCHANT_REMARK}"
+    assert txns[3]["remarks"] == HIGH_VALUE_DEBIT_REMARK
+    assert not txns[4].get("remarks")
+    assert txns[5]["remarks"] == AMBIGUOUS_MERCHANT_REMARK
+    assert not txns[6].get("remarks")
+    assert txns[7]["remarks"] == CORP_REIMBURSE_REMARK
+    assert txns[8]["remarks"] == HIGH_VALUE_CREDIT_REMARK
+    assert not txns[9].get("remarks")
 
 
 def test_parse_categorizer_guards_handles_invalid_and_overrides():
@@ -1102,7 +1133,10 @@ def test_parse_categorizer_guards_handles_invalid_and_overrides():
     assert custom["dining_lodging_keywords"] == ["hotel"]
     assert custom["ambiguous_merchant_thresholds"] == {"pharmeasy": 3000.0}
     bad_merch = _parse_categorizer_guards({"ambiguous_merchant_thresholds": "bad"})
-    assert bad_merch["ambiguous_merchant_thresholds"] == {"pharmeasy": 2000.0}
+    assert (
+        bad_merch["ambiguous_merchant_thresholds"]
+        == DEFAULT_CATEGORIZER_GUARDS["ambiguous_merchant_thresholds"]
+    )
 
 
 def test_refund_matcher_critic_regressions(mock_matchers_file):

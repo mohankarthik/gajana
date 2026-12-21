@@ -91,6 +91,8 @@ DEFAULT_CATEGORIZER_GUARDS: dict[str, Any] = {
     ],
     "ambiguous_merchant_thresholds": {
         "pharmeasy": 2000.0,
+        "gyftr via smartbuy": 5000.0,
+        "gyftr smartbuy": 5000.0,
     },
 }
 

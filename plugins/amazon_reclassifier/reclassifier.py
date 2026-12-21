@@ -39,6 +39,7 @@ _STANDALONE_AMAZON_RE = re.compile(
     re.IGNORECASE,
 )
 _FP_SHORT_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
+_AMAZON_MERCHANT_RE = re.compile(r"(?:amazon|amzn|\basspl)", re.IGNORECASE)
 
 
 @dataclass
@@ -47,6 +48,7 @@ class ReclassReport:
 
     month: str
     already_posted: bool = False
+    skipped_before_min_month: bool = False
     dry_run: bool = False
     item_count: int = 0
     gmail_totals: dict[str, float] = field(default_factory=dict)
@@ -76,7 +78,7 @@ def _safe_amount(val: Any) -> float:
 
 def _is_amazon_ledger_row(txn: dict[Any, Any]) -> bool:
     desc_low = _clean_cell(txn.get("description")).lower()
-    if "amazon" not in desc_low and "amzn" not in desc_low:
+    if not _AMAZON_MERCHANT_RE.search(desc_low):
         return False
     if "amazon pay credit car" in desc_low:
         return False
@@ -177,7 +179,9 @@ class AmazonReclassifier:
         order_groups: dict[str, list[AmazonItem]] = defaultdict(list)
         for it in items:
             order_groups[it.order_id].append(it)
-        order_meta: dict[str, tuple[Any, tuple[float, ...]]] = {}
+        order_meta: dict[
+            str, tuple[datetime.date, float, Optional[float], tuple[float, ...], str]
+        ] = {}
         for oid, grp in order_groups.items():
             sum_lines = round(sum(i.line_total for i in grp), 2)
             printed_total = next(
@@ -188,12 +192,21 @@ class AmazonReclassifier:
                 if printed_total is not None and printed_total != sum_lines
                 else (sum_lines,)
             )
-            order_meta[oid] = (grp[0].order_date, cand_totals)
+            bundle_id = next((i.bundle_id for i in grp if i.bundle_id), "")
+            order_meta[oid] = (
+                grp[0].order_date,
+                sum_lines,
+                printed_total,
+                cand_totals,
+                bundle_id,
+            )
 
         matched_orders: set[str] = set()
         matched_log: list[tuple[str, str, float]] = []
         unmatched_non_hh: list[dict[Any, Any]] = []
+        step1a_unmatched_debits: list[dict[Any, Any]] = []
 
+        # Step 1a: Exact single-order match (±tol, -1d..+ORDER_MATCH_DATE_DAYS).
         for txn in non_hh_ledger:
             amt = _safe_amount(txn.get("amount", 0.0))
             cat = _clean_cell(txn.get("category"))
@@ -204,22 +217,88 @@ class AmazonReclassifier:
             txn_date = txn["date"].date()
             best_oid: Optional[str] = None
             best_score: Optional[tuple[float, int]] = None
-            for oid, (ord_date, cand_totals) in order_meta.items():
+            for oid, (ord_date, _sl, _pt, cand_totals, _bid) in order_meta.items():
                 if oid in matched_orders or oid == "unknown":
                     continue
                 diff_amt = min(abs(txn_mag - t) for t in cand_totals)
-                diff_days = abs((txn_date - ord_date).days)
+                delta_days = (txn_date - ord_date).days
                 if (
                     diff_amt <= ORDER_MATCH_AMOUNT_TOL
-                    and diff_days <= ORDER_MATCH_DATE_DAYS
+                    and -1 <= delta_days <= ORDER_MATCH_DATE_DAYS
                 ):
-                    score = (diff_amt, diff_days)
+                    score = (diff_amt, abs(delta_days))
                     if best_score is None or score < best_score:
                         best_score = score
                         best_oid = oid
             if best_oid is not None:
                 matched_orders.add(best_oid)
                 matched_log.append((best_oid, cat, round(txn_mag, 2)))
+            else:
+                step1a_unmatched_debits.append(txn)
+
+        def _bundle_match_score(
+            oids: list[str], txn_mag: float, txn_date: datetime.date
+        ) -> Optional[tuple[float, int, int]]:
+            if len(oids) < 2:
+                return None
+            deltas = [(txn_date - order_meta[o][0]).days for o in oids]
+            if any(d < -1 or d > ORDER_MATCH_DATE_DAYS for d in deltas):
+                return None
+            max_days = max(abs(d) for d in deltas)
+            sum_lines_raw = 0.0
+            sum_printed_raw = 0.0
+            for o in oids:
+                _od, sl_o, pt_o, _co, _bo = order_meta[o]
+                sum_lines_raw += sl_o
+                sum_printed_raw += pt_o if pt_o is not None else sl_o
+            sum_lines_b = round(sum_lines_raw, 2)
+            sum_printed_b = round(sum_printed_raw, 2)
+            cands = (
+                (sum_lines_b, sum_printed_b)
+                if sum_printed_b != sum_lines_b
+                else (sum_lines_b,)
+            )
+            diff_amt = min(abs(txn_mag - t) for t in cands)
+            if diff_amt <= ORDER_MATCH_AMOUNT_TOL:
+                return (diff_amt, max_days, len(oids))
+            return None
+
+        # Step 1b: Full multi-order bundle match (email bundle_id first, then
+        # full same-day groups of un-bundled items with no bundle_id).
+        for txn in step1a_unmatched_debits:
+            amt = _safe_amount(txn.get("amount", 0.0))
+            cat = _clean_cell(txn.get("category"))
+            txn_mag = abs(amt)
+            txn_date = txn["date"].date()
+
+            by_bundle: dict[str, list[str]] = defaultdict(list)
+            by_unbundled_day: dict[datetime.date, list[str]] = defaultdict(list)
+            for oid, (ord_date, _sl, _pt, _cands, bid) in order_meta.items():
+                if oid in matched_orders or oid == "unknown":
+                    continue
+                if bid:
+                    by_bundle[bid].append(oid)
+                elif -1 <= (txn_date - ord_date).days <= ORDER_MATCH_DATE_DAYS:
+                    by_unbundled_day[ord_date].append(oid)
+
+            best_oids: Optional[list[str]] = None
+            best_bscore: Optional[tuple[float, int, int]] = None
+            for oids in by_bundle.values():
+                sc = _bundle_match_score(oids, txn_mag, txn_date)
+                if sc is not None and (best_bscore is None or sc < best_bscore):
+                    best_bscore = sc
+                    best_oids = sorted(oids)
+
+            if best_oids is None:
+                for day_oids in by_unbundled_day.values():
+                    sc = _bundle_match_score(day_oids, txn_mag, txn_date)
+                    if sc is not None and (best_bscore is None or sc < best_bscore):
+                        best_bscore = sc
+                        best_oids = sorted(day_oids)
+
+            if best_oids is not None:
+                matched_orders.update(best_oids)
+                matched_log.append(("+".join(best_oids), cat, round(txn_mag, 2)))
             else:
                 unmatched_non_hh.append(txn)
 
@@ -344,7 +423,7 @@ class AmazonReclassifier:
                 if not norm_dt.startswith(month_prefix):
                     continue
                 desc_low = str(row[1]).lower()
-                if "amazon" not in desc_low and "amzn" not in desc_low:
+                if not _AMAZON_MERCHANT_RE.search(desc_low):
                     continue
                 cat = str(row[4]).strip()
                 if not cat or cat == SOURCE_CATEGORY:
@@ -354,11 +433,26 @@ class AmazonReclassifier:
                     totals[cat] += dr
         return {k: round(v, 2) for k, v in totals.items()}
 
-    def run(self, ym: str, *, dry_run: bool = False) -> ReclassReport:
+    def run(
+        self,
+        ym: str,
+        *,
+        dry_run: bool = False,
+        min_month: Optional[str] = None,
+    ) -> ReclassReport:
         """Compute (and unless dry_run, append) the monthly Amazon reclass journal."""
         first_day, last_day = month_bounds(ym)
         month_end_iso = last_day.isoformat()
         report = ReclassReport(month=ym, dry_run=dry_run)
+
+        if min_month is not None:
+            month_bounds(min_month)
+            if ym < min_month:
+                logger.info(
+                    f"Amazon reclassifier: {ym} is before min-month {min_month}; skipping."
+                )
+                report.skipped_before_min_month = True
+                return report
 
         existing_cash = self.ds.get_cash_log_data()
         if _existing_month_marker(existing_cash, ym):

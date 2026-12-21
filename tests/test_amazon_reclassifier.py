@@ -1114,3 +1114,251 @@ def test_reclassifier_triage_split_life_event_overflow_and_direct_sheets_append(
     assert appended[0]["body"]["values"] == [
         ["2026-11-30", "desc", "10.00", "", "Cat", "m"]
     ]
+
+
+def test_crlf_multi_order_asspl_bundle_and_triage_and_non_collision(tmp_path):
+    """CRLF confirmation emails split every Order # section cleanly (including
+    split same-order sections), and ASSPLBangalore matches bundled Life Event
+    orders in Step 1b without leaking into Expense:Clothing."""
+    from plugins.amazon_reclassifier.reclassifier import _is_amazon_ledger_row
+
+    assert _is_amazon_ledger_row({"description": "ASSPLBangalore", "amount": -23926.09})
+    assert _is_amazon_ledger_row({"description": "EMI ASSPLBangalore", "amount": -8500})
+    assert not _is_amazon_ledger_row(
+        {"description": "GLASSPLATE STORE", "amount": -500}
+    )
+
+    # CRLF multi-order email where 3 sections form 2 orders (one split across 2 sections)
+    body = (
+        "Your Orders\r\n"
+        "Order #\r\n"
+        "https://www.amazon.in/your-orders/order-details?orderID=405-7098389-5673113&ref_=x\r\n"
+        "* C J Enterprise Women's Banarasi Saree\r\n"
+        "  Quantity: 1\r\n"
+        "  12000 INR\r\n"
+        "Total\r\n"
+        "11950.09 INR\r\n"
+        "Order #\r\n"
+        "https://www.amazon.in/your-orders/order-details?orderID=405-7427414-3079550&ref_=x\r\n"
+        "* Monjolika Fashion Women's Silk Saree\r\n"
+        "  Quantity: 1\r\n"
+        "  5000 INR\r\n"
+        "Order #\r\n"
+        "https://www.amazon.in/your-orders/order-details?orderID=405-7427414-3079550&ref_=x\r\n"
+        "* SWORNOF Women's Kanjivaram Saree\r\n"
+        "  Quantity: 1\r\n"
+        "  7000 INR\r\n"
+        "Total\r\n"
+        "11976.00 INR\r\n"
+    )
+    msg_bundle = {
+        "id": "msg-nov25-bundle",
+        "internalDate": "1795564800000",  # 2026-11-25 IST
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: 3 Sarees"},
+            ],
+            "mimeType": "text/plain",
+            "body": {"data": _b64(body)},
+        },
+    }
+    msg_other = {
+        "id": "msg-nov26-baby",
+        "internalDate": "1795651200000",  # 2026-11-26 IST
+        "payload": {
+            "headers": [
+                {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                {"name": "Subject", "value": "Ordered: Baby"},
+            ],
+            "plain_text": (
+                "Order #\n405-9999999-1111111\n"
+                "* Aveeno Baby Cream\n  Quantity: 1\n  1200 INR\nTotal\n1200 INR\n"
+            ),
+        },
+    }
+    parsed = parse_amazon_email(msg_bundle)
+    assert len(parsed) == 3
+    assert {i.order_id for i in parsed} == {
+        "405-7098389-5673113",
+        "405-7427414-3079550",
+    }
+    assert all(i.bundle_id == "msg-nov25-bundle" for i in parsed)
+
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            [
+                "2026-11-25",
+                "ASSPLBangalore",
+                "23926.09",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+        ],
+    )
+    fixture = tmp_path / "bundle.json"
+    fixture.write_text(json.dumps([msg_bundle, msg_other]), encoding="utf-8")
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    report = AmazonReclassifier(ds, classifier=clf, fixture_path=str(fixture)).run(
+        "2026-11", dry_run=True
+    )
+    assert report.matched_cc_orders == [
+        ("405-7098389-5673113+405-7427414-3079550", "Life Event", 23926.09)
+    ]
+    assert report.net_moves == {"Expense:Baby": 1200.0}
+
+    # Verify ASSPLBangalore also works in _triage_split_amazon_by_cat.
+    cash_rows = [
+        [
+            "2026-11-22",
+            "Split #20: ASSPLBangalore → Expense:Personal Care",
+            "655.34",
+            "",
+            "Expense:Personal Care",
+            "auto:triage-split:20:cafebabe:Expense:Personal Care",
+        ],
+        [
+            "2026-11-22",
+            "Split #20 offset (from Expense:Household)",
+            "",
+            "655.34",
+            "Expense:Household",
+            "auto:triage-split:20:cafebabe:offset",
+        ],
+    ]
+    assert AmazonReclassifier._triage_split_amazon_by_cat(cash_rows, "2026-11") == {
+        "Expense:Personal Care": 655.34
+    }
+
+
+def test_same_day_bundle_without_bundle_id_and_min_month_guard(tmp_path):
+    """Same-day multi-order bundle matches even without bundle_id, and
+    --min-month skips earlier months without touching Gmail or Sheets."""
+    ds = CSVDataSource(str(tmp_path / "db"))
+    items = [
+        AmazonItem(
+            order_id="405-1000000-0000001",
+            order_date=datetime.date(2026, 11, 22),
+            item_name="Venusia Max Cream",
+            quantity=1,
+            unit_price=4000.0,
+            order_total=4000.0,
+        ),
+        AmazonItem(
+            order_id="405-1000000-0000002",
+            order_date=datetime.date(2026, 11, 22),
+            item_name="Plum Serum",
+            quantity=1,
+            unit_price=4655.34,
+            order_total=4655.34,
+        ),
+    ]
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    rec = AmazonReclassifier(ds, classifier=clf)
+    remaining, matched, _ = rec._exclude_already_booked_orders(
+        items,
+        [
+            {
+                "date": datetime.datetime(2026, 11, 22),
+                "description": "ASSPLBangalore",
+                "amount": -8655.34,
+                "category": "Expense:Personal Care",
+            }
+        ],
+        "2026-11",
+    )
+    assert remaining == []
+    assert matched == [
+        ("405-1000000-0000001+405-1000000-0000002", "Expense:Personal Care", 8655.34)
+    ]
+
+    class _ExplodingDS:
+        def get_cash_log_data(self):
+            raise AssertionError("must not read Sheets before min_month check")
+
+    skipped = AmazonReclassifier(_ExplodingDS(), classifier=clf).run(
+        "2026-12", dry_run=False, min_month="2027-01"
+    )
+    assert skipped.skipped_before_min_month is True
+    assert skipped.rows_written == 0
+
+    # Allowed month proceeds normally.
+    allowed = AmazonReclassifier(
+        ds, classifier=clf, fixture_path=str(SAMPLE_EMAILS_PATH)
+    ).run("2027-01", dry_run=True, min_month="2027-01")
+    assert allowed.skipped_before_min_month is False
+
+    # CLI --min-month exits 0 cleanly as no-op.
+    res = subprocess.run(
+        [
+            sys.executable,
+            "run_amazon_reclassifier.py",
+            "--month",
+            "2026-12",
+            "--min-month",
+            "2027-01",
+            "--csv-db-path",
+            str(tmp_path / "db"),
+            "--no-llm",
+        ],
+        cwd=str(REPO_DIR),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "skipped (before min-month)" in res.stdout
+
+
+def test_bundle_matching_directional_date_and_no_cross_email_combine(tmp_path):
+    """Charges dated days before an order never match it, and separate confirmation
+    emails on the same day never combine into a fake cross-email bundle."""
+    ds = CSVDataSource(str(tmp_path / "db"))
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    rec = AmazonReclassifier(ds, classifier=clf)
+    items = [
+        AmazonItem(
+            order_id="405-2000000-0000001",
+            order_date=datetime.date(2026, 11, 25),
+            item_name="Item A",
+            quantity=1,
+            unit_price=1000.0,
+            order_total=1000.0,
+            bundle_id="email-a",
+        ),
+        AmazonItem(
+            order_id="405-2000000-0000002",
+            order_date=datetime.date(2026, 11, 25),
+            item_name="Item B",
+            quantity=1,
+            unit_price=733.41,
+            order_total=733.41,
+            bundle_id="email-b",
+        ),
+    ]
+    remaining, matched, _ = rec._exclude_already_booked_orders(
+        items,
+        [
+            # 5 days BEFORE order date -> must NOT match Item A!
+            {
+                "date": datetime.datetime(2026, 11, 20),
+                "description": "AMAZONMUMBAI",
+                "amount": -1000.0,
+                "category": "Expense:Electronics",
+            },
+            # Separate emails email-a + email-b must NOT combine to match 1733.41!
+            {
+                "date": datetime.datetime(2026, 11, 27),
+                "description": "ASSPLBangalore",
+                "amount": -1733.41,
+                "category": "Expense:Personal Care",
+            },
+        ],
+        "2026-11",
+    )
+    assert len(remaining) == 2
+    assert matched == []

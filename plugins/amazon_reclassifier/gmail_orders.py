@@ -23,7 +23,7 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 _ORDER_ID_RE = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
 _ORDER_ID_URL_RE = re.compile(r"orderID=(\d{3}-\d{7}-\d{7})", re.IGNORECASE)
-_ORDER_SECTION_SPLIT_RE = re.compile(r"(?im)^[ \t]*Order\s*#[ \t]*$")
+_ORDER_SECTION_SPLIT_RE = re.compile(r"(?im)^[ \t]*Order\s*#[ \t]*\r?$")
 _ITEM_RE = re.compile(
     r"^[ \t]*\*\s+([^\r\n]+?)(?:\r?\n\s*){1,2}Quantity:\s*(\d+)(?:\r?\n\s*){1,2}"
     r"(?:(\d[\d,]*(?:\.\d+)?)\s*INR|(?:Rs\.?|₹)\s*(\d[\d,]*(?:\.\d+)?))",
@@ -52,6 +52,7 @@ class AmazonItem:
     is_fresh: bool = False
     is_cancellation: bool = False
     order_total: Optional[float] = None
+    bundle_id: str = ""
 
     @property
     def line_total(self) -> float:
@@ -223,6 +224,7 @@ def parse_amazon_email(msg: dict[str, Any]) -> list[AmazonItem]:
         return []
 
     msg_date = _parse_message_date(msg, headers)
+    msg_id = str(msg.get("id") or "")
     is_cancel = _is_cancellation_email(headers, body)
     parts = _ORDER_SECTION_SPLIT_RE.split(body)
     if len(parts) > 1:
@@ -242,9 +244,12 @@ def parse_amazon_email(msg: dict[str, Any]) -> list[AmazonItem]:
         if not parsed_matches:
             continue
         header_chunk = sec[: parsed_matches[0].start()]
-        m_url = _ORDER_ID_URL_RE.search(header_chunk) or _ORDER_ID_URL_RE.search(sec)
-        m_id = _ORDER_ID_RE.search(header_chunk) or _ORDER_ID_RE.search(sec)
-        order_id = m_url.group(1) if m_url else (m_id.group(1) if m_id else "unknown")
+        m_hdr = _ORDER_ID_URL_RE.search(header_chunk) or _ORDER_ID_RE.search(
+            header_chunk
+        )
+        m_any = _ORDER_ID_URL_RE.search(sec) or _ORDER_ID_RE.search(sec)
+        m_ord = m_hdr or m_any
+        order_id = m_ord.group(1) if m_ord else "unknown"
 
         total_match = _ORDER_TOTAL_RE.search(sec)
         order_total: Optional[float] = None
@@ -270,6 +275,7 @@ def parse_amazon_email(msg: dict[str, Any]) -> list[AmazonItem]:
                     is_fresh=sec_fresh,
                     is_cancellation=is_cancel,
                     order_total=order_total,
+                    bundle_id=msg_id,
                 )
             )
     return items

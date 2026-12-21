@@ -35,6 +35,9 @@ def _previous_month(today: datetime.date | None = None) -> str:
 
 def _print_report(report: ReclassReport) -> None:
     print(f"\n=== Amazon Reclassifier Report ({report.month}) ===")
+    if report.skipped_before_min_month:
+        print("Status: skipped (before min-month).")
+        return
     if report.already_posted:
         print("Status: already posted (strict no-op).")
         return
@@ -71,6 +74,12 @@ def main() -> None:
         type=str,
         default=None,
         help="Target completed month YYYY-MM (default: previous calendar month).",
+    )
+    parser.add_argument(
+        "--min-month",
+        type=str,
+        default=None,
+        help="Earliest YYYY-MM month allowed to run; earlier months exit as a no-op.",
     )
     parser.add_argument(
         "--dry-run",
@@ -122,7 +131,7 @@ def main() -> None:
         classifier=classifier,
         fixture_path=args.gmail_fixture,
     )
-    report = reclassifier.run(ym, dry_run=args.dry_run)
+    report = reclassifier.run(ym, dry_run=args.dry_run, min_month=args.min_month)
     _print_report(report)
 
 

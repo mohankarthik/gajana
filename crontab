@@ -29,3 +29,9 @@ SHELL=/bin/sh
 # Every minute: poll Telegram for cash entries and append them to the Cash
 # Transactions sheet (no-op until the bot is configured).
 * * * * * cd /app && python run_telegram_bot.py
+
+# Monthly 5th at 09:00 IST: reclassify previous month's Amazon.in spend out of
+# Expense:Household via an idempotent zero-sum Cash Transactions journal.
+# Guarded with --min-month 2027-01 so full-year 2026 DSAR reclassification
+# (posted through 2026-12-19) is never double-counted.
+0 9 5 * * cd /app && python run_amazon_reclassifier.py --min-month 2027-01

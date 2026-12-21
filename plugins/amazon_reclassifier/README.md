@@ -31,8 +31,10 @@ Re-running for a month whose marker already exists is a strict no-op.
 
 ## Suggested Cron Schedule
 
-Add to `crontab` (not modified automatically) to run on the 5th of each month at 09:00 IST:
+Configured in `crontab` to run on the 5th of each month at 09:00 IST (guarded with
+`--min-month 2027-01` so earlier months with manual/DSAR backfills are skipped as
+strict no-ops):
 
 ```cron
-0 9 5 * * cd /app && python run_amazon_reclassifier.py
+0 9 5 * * cd /app && python run_amazon_reclassifier.py --min-month 2027-01
 ```
