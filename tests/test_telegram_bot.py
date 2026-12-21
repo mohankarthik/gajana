@@ -2495,3 +2495,154 @@ def test_triage_split_uncategorized_currency_and_mismatch_and_direct_sheets(tmp_
         bot_sheets._update_transaction_cells("cc", [(0, "Expense:Baby", "")])
     with pytest.raises(RuntimeError, match="API 503"):
         bot_sheets._append_cash_rows([["2026-08-01", "x", "1", "", "A", "m"]])
+
+
+def test_triage_google_ds_direct_read_failure_retries_not_systemexit(tmp_path):
+    """GoogleDataSource triage reads bypass @retry_on_gcp_error so transient read
+    errors propagate to _record_backend_error / _should_retry_event instead of
+    killing the process with SystemExit or falsely rejecting valid categories."""
+    from src.google_data_source import GoogleDataSource
+    from src.triage import TriageStore
+
+    class _FailReadSheets:
+        def spreadsheets(self):
+            return self
+
+        def values(self):
+            return self
+
+        def get(self, **kwargs):
+            raise RuntimeError("Sheets read 503")
+
+    class _FakeGoogleDS(GoogleDataSource):
+        def __init__(self) -> None:
+            self.sheets_service = _FailReadSheets()
+
+        def get_transaction_log_data(self, log_type):
+            raise SystemExit(1)
+
+        def get_cash_log_data(self):
+            raise SystemExit(1)
+
+    triage_path = str(tmp_path / "pending_triage.json")
+    TriageStore(triage_path).register_candidates(
+        {
+            "bank": [],
+            "cc": [
+                {
+                    "date": datetime.date(2026, 8, 1),
+                    "description": "HOLIDAY INN EXPRESS",
+                    "amount": -91000.0,
+                    "category": "Expense:Dining",
+                    "account": "cc-hdfc-infiniametal",
+                    "remarks": "REVIEW: high-value spend",
+                }
+            ],
+        }
+    )
+
+    for seq, cmd in [
+        (1, "/ok 1"),
+        (2, "/fix 1 Life Event"),
+        (3, "/split 1 50000 Life Event 41000 Vacation:Lodging"),
+    ]:
+        client = FakeChatClient()
+        client.events = [
+            {"seq": seq, "event_type": "message", "sender_id": "111", "text": cmd}
+        ]
+        bot = TelegramCashBot(
+            _FakeGoogleDS(),
+            SETTINGS,
+            str(tmp_path / f"state_{seq}.json"),
+            chat_client=client,  # type: ignore[arg-type]
+            addon_cards={},
+            triage_state_path=triage_path,
+        )
+        assert bot.run_once() == 0
+        assert client.acked == []
+        assert client.sent == []
+        assert bot.state["retry_seq"] == seq
+        assert bot.state["retry_count"] == 1
+
+    bot_cat = TelegramCashBot(
+        _FakeGoogleDS(),
+        SETTINGS,
+        str(tmp_path / "state_cat.json"),
+        chat_client=FakeChatClient(),  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=triage_path,
+    )
+    with pytest.raises(RuntimeError, match="Sheets read 503"):
+        bot_cat._allowed_triage_categories()
+
+
+def test_triage_google_ds_direct_read_success_paths(tmp_path):
+    """_read_log_rows and _read_cash_rows read via self.sheets directly on GoogleDataSource."""
+    from src.google_data_source import GoogleDataSource
+
+    seen_ranges: list[str] = []
+
+    class _OkReadSheets:
+        def spreadsheets(self):
+            return self
+
+        def values(self):
+            return self
+
+        def get(self, spreadsheetId=None, range=None):
+            seen_ranges.append(str(range))
+
+            class _R:
+                def execute(self_inner):
+                    if "Cash Transactions" in str(range):
+                        return {
+                            "values": [["2026-08-01", "Cash", "10", "", "Misc", ""]]
+                        }
+                    return {
+                        "values": [
+                            [
+                                "Date",
+                                "Description",
+                                "Debit",
+                                "Credit",
+                                "Category",
+                                "Remarks",
+                                "Account",
+                            ],
+                            [
+                                "2026-08-01",
+                                "ITEM",
+                                "100",
+                                "",
+                                "Life Event",
+                                "",
+                                "cc-hdfc",
+                            ],
+                        ]
+                    }
+
+            return _R()
+
+    class _FakeGoogleDS(GoogleDataSource):
+        def __init__(self) -> None:
+            self.sheets_service = _OkReadSheets()
+
+        def get_transaction_log_data(self, log_type):
+            raise AssertionError("must bypass @retry_on_gcp_error wrapper")
+
+        def get_cash_log_data(self):
+            raise AssertionError("must bypass @retry_on_gcp_error wrapper")
+
+    bot = TelegramCashBot(
+        _FakeGoogleDS(),
+        SETTINGS,
+        str(tmp_path / "state.json"),
+        chat_client=FakeChatClient(),  # type: ignore[arg-type]
+        addon_cards={},
+        triage_state_path=str(tmp_path / "t.json"),
+    )
+    allowed = bot._allowed_triage_categories()
+    assert "life event" in allowed
+    assert "misc" in allowed
+    assert len(seen_ranges) == 3
+    assert any("Cash Transactions" in r for r in seen_ranges)

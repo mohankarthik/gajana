@@ -34,14 +34,16 @@ from src.chat_client import (
 )
 from src.constants import (
     ADDON_CARDS,
+    BANK_TRANSACTIONS_FULL_RANGE,
     BANK_TRANSACTIONS_SHEET_NAME,
+    CC_TRANSACTIONS_FULL_RANGE,
     CC_TRANSACTIONS_SHEET_NAME,
     DEFAULT_CATEGORY,
     EXPECTED_SHEET_COLUMNS,
     RETIRED_CATEGORIES,
     TRANSACTIONS_SHEET_ID,
 )
-from src.google_data_source import _normalize_date_str
+from src.google_data_source import GoogleDataSource, _normalize_date_str
 from src.llm_client import LLMClient, LLMGatewayError
 from src.triage import (
     TriageStore,
@@ -654,20 +656,14 @@ class TelegramCashBot:
 
         cat_col = EXPECTED_SHEET_COLUMNS.index("Category")
         for sheet in ("bank", "cc"):
-            try:
-                rows = self.ds.get_transaction_log_data(sheet)
-                for r in rows[1:]:
-                    if len(r) > cat_col:
-                        _add(r[cat_col])
-            except Exception as e:
-                logger.debug(f"Could not read {sheet} categories for triage: {e}")
+            rows = self._read_log_rows(sheet)
+            for r in rows[1:]:
+                if len(r) > cat_col:
+                    _add(r[cat_col])
 
-        try:
-            for r in self._read_cash_rows():
-                if len(r) > 4:
-                    _add(r[4])
-        except Exception as e:
-            logger.debug(f"Could not read cash categories for triage: {e}")
+        for r in self._read_cash_rows():
+            if len(r) > 4:
+                _add(r[4])
 
         return allowed
 
@@ -688,7 +684,36 @@ class TelegramCashBot:
             return None, f"Unknown category '{cleaned}'."
         return canon, ""
 
+    def _read_log_rows(self, sheet: str) -> list[list[Any]]:
+        # Call self.sheets directly for GoogleDataSource so @retry_on_gcp_error
+        # cannot raise SystemExit and wedge the finance queue.
+        if isinstance(self.ds, GoogleDataSource) and self.sheets:
+            range_to_fetch = (
+                BANK_TRANSACTIONS_FULL_RANGE
+                if sheet == "bank"
+                else CC_TRANSACTIONS_FULL_RANGE
+            )
+            resp = (
+                self.sheets.spreadsheets()
+                .values()
+                .get(spreadsheetId=TRANSACTIONS_SHEET_ID, range=range_to_fetch)
+                .execute()
+            )
+            return list(resp.get("values", []))
+        return list(self.ds.get_transaction_log_data(sheet))
+
     def _read_cash_rows(self) -> list[list[Any]]:
+        if isinstance(self.ds, GoogleDataSource) and self.sheets:
+            resp = (
+                self.sheets.spreadsheets()
+                .values()
+                .get(
+                    spreadsheetId=TRANSACTIONS_SHEET_ID,
+                    range=f"'{CASH_SHEET_NAME}'!B3:G",
+                )
+                .execute()
+            )
+            return list(resp.get("values", []))
         if hasattr(self.ds, "get_cash_log_data"):
             return list(self.ds.get_cash_log_data())
         return list(
@@ -781,7 +806,8 @@ class TelegramCashBot:
         if item.get("status") != "open":
             self.send_message(f"Triage item #{item_id} is already resolved.")
             return None, None
-        match = find_verified_sheet_row(self.ds, item)
+        rows = self._read_log_rows(item["sheet"])
+        match = find_verified_sheet_row(self.ds, item, rows_override=rows)
         if match is None:
             self.send_message(
                 f"✗ Could not verify row for #{item_id} in {item['sheet']} sheet "

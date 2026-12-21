@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -19,7 +20,9 @@ from plugins.amazon_reclassifier.gmail_orders import (
 )
 from src.addon_tracker import is_reimbursable_addon_row
 from src.constants import DEFAULT_CATEGORY
+from src.google_data_source import _normalize_date_str
 from src.transaction_processor import TransactionProcessor
+from src.triage import parse_money
 from src.utils import is_card_bill_payment_or_cashback
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,11 @@ MARKER_PREFIX = "auto:amazon-reclass"
 SOURCE_CATEGORY = "Expense:Household"
 ORDER_MATCH_AMOUNT_TOL = 15.0
 ORDER_MATCH_DATE_DAYS = 5
+_STANDALONE_AMAZON_RE = re.compile(
+    r"(?:gift\s*card|e-?gift|amazon\s+pay\s+in\s+grocery|amazon\.in\s*-\s*grocer)",
+    re.IGNORECASE,
+)
+_FP_SHORT_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
 
 
 @dataclass
@@ -54,7 +62,7 @@ def _existing_month_marker(cash_rows: list[list[Any]], ym: str) -> bool:
     return False
 
 
-def _is_amazon_cc_row(txn: dict[Any, Any]) -> bool:
+def _is_amazon_ledger_row(txn: dict[Any, Any]) -> bool:
     desc_low = str(txn.get("description") or "").lower()
     if "amazon" not in desc_low and "amzn" not in desc_low:
         return False
@@ -69,6 +77,31 @@ def _is_amazon_cc_row(txn: dict[Any, Any]) -> bool:
     if is_reimbursable_addon_row(txn):
         return False
     return True
+
+
+_is_amazon_cc_row = _is_amazon_ledger_row
+
+
+def _is_standalone_amazon_txn(desc: Any) -> bool:
+    return bool(_STANDALONE_AMAZON_RE.search(str(desc or "")))
+
+
+def _parse_triage_split_marker(remarks: str) -> Optional[tuple[str, str]]:
+    """Return (group_prefix, suffix) for an ``auto:triage-split:...`` remark, else None."""
+    needle = "auto:triage-split:"
+    for raw_part in remarks.split(";"):
+        part = raw_part.strip()
+        pos = part.find(needle)
+        if pos == -1:
+            continue
+        tail = part[pos + len(needle) :]
+        pieces = tail.split(":")
+        if len(pieces) < 2 or not pieces[0]:
+            continue
+        if len(pieces) >= 3 and _FP_SHORT_RE.match(pieces[1]):
+            return f"{needle}{pieces[0]}:{pieces[1]}", ":".join(pieces[2:])
+        return f"{needle}{pieces[0]}", ":".join(pieces[1:])
+    return None
 
 
 class AmazonReclassifier:
@@ -98,23 +131,34 @@ class AmazonReclassifier:
             raise RuntimeError("Gmail service unavailable for Amazon reclassifier.")
         return fetch_amazon_messages(svc, ym)
 
-    def _exclude_already_booked_orders(
+    def _partition_already_booked_orders(
         self,
         items: list[AmazonItem],
-        cc_window_txns: list[dict[Any, Any]],
+        ledger_window_txns: list[dict[Any, Any]],
         ym: str,
-    ) -> tuple[list[AmazonItem], list[tuple[str, str, float]], dict[str, float]]:
-        """Two-step double-count guard:
-        1. Greedily match non-Household CC debits across the ±5d window to Gmail
+    ) -> tuple[
+        list[AmazonItem],
+        list[tuple[str, str, float]],
+        dict[str, float],
+        list[dict[Any, Any]],
+    ]:
+        """Two-step double-count guard across CC and Bank Amazon rows:
+        1. Greedily match non-Household debits across the ±5d window to Gmail
            orders by total (±₹15, ±5d) so manually reclassified orders (including
            cross-month charges like Nov 30 -> Dec 2) are dropped.
-        2. Net unmatched non-Household Amazon CC spend strictly within ``ym``.
+        2. Collect unmatched non-Household Amazon spend strictly within ``ym``
+           (keeping Uncategorized debits available for cross-category overflow).
         """
-        non_hh_cc = [
+        non_hh_ledger = [
             t
-            for t in cc_window_txns
+            for t in ledger_window_txns
             if str(t.get("category") or "").strip()
             not in ("", DEFAULT_CATEGORY, SOURCE_CATEGORY)
+        ]
+        uncat_ledger = [
+            t
+            for t in ledger_window_txns
+            if str(t.get("category") or "").strip() in ("", DEFAULT_CATEGORY)
         ]
 
         # Build order totals from active items.
@@ -136,23 +180,23 @@ class AmazonReclassifier:
 
         matched_orders: set[str] = set()
         matched_log: list[tuple[str, str, float]] = []
-        unmatched_cc: list[dict[Any, Any]] = []
+        unmatched_non_hh: list[dict[Any, Any]] = []
 
-        for txn in non_hh_cc:
+        for txn in non_hh_ledger:
             amt = float(txn.get("amount", 0.0) or 0.0)
             cat = str(txn.get("category") or "").strip()
             if amt >= 0:
-                unmatched_cc.append(txn)
+                unmatched_non_hh.append(txn)
                 continue
-            cc_mag = abs(amt)
-            cc_date = txn["date"].date()
+            txn_mag = abs(amt)
+            txn_date = txn["date"].date()
             best_oid: Optional[str] = None
             best_score: Optional[tuple[float, int]] = None
             for oid, (ord_date, cand_totals) in order_meta.items():
                 if oid in matched_orders or oid == "unknown":
                     continue
-                diff_amt = min(abs(cc_mag - t) for t in cand_totals)
-                diff_days = abs((cc_date - ord_date).days)
+                diff_amt = min(abs(txn_mag - t) for t in cand_totals)
+                diff_days = abs((txn_date - ord_date).days)
                 if (
                     diff_amt <= ORDER_MATCH_AMOUNT_TOL
                     and diff_days <= ORDER_MATCH_DATE_DAYS
@@ -163,51 +207,124 @@ class AmazonReclassifier:
                         best_oid = oid
             if best_oid is not None:
                 matched_orders.add(best_oid)
-                matched_log.append((best_oid, cat, round(cc_mag, 2)))
+                matched_log.append((best_oid, cat, round(txn_mag, 2)))
             else:
-                unmatched_cc.append(txn)
+                unmatched_non_hh.append(txn)
 
         remaining_items = [it for it in items if it.order_id not in matched_orders]
 
-        cc_by_cat_raw: dict[str, float] = defaultdict(float)
-        for txn in unmatched_cc:
+        by_cat_raw: dict[str, float] = defaultdict(float)
+        for txn in unmatched_non_hh:
             if txn["date"].strftime("%Y-%m") != ym:
                 continue
             cat = str(txn.get("category") or "").strip()
-            cc_by_cat_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
-        cc_already_booked = {
-            cat: round(val, 2) for cat, val in cc_by_cat_raw.items() if val > 0
+            by_cat_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+        already_booked = {
+            cat: round(val, 2) for cat, val in by_cat_raw.items() if val > 0
         }
-        return remaining_items, matched_log, cc_already_booked
+        return (
+            remaining_items,
+            matched_log,
+            already_booked,
+            unmatched_non_hh + uncat_ledger,
+        )
+
+    def _exclude_already_booked_orders(
+        self,
+        items: list[AmazonItem],
+        ledger_window_txns: list[dict[Any, Any]],
+        ym: str,
+    ) -> tuple[list[AmazonItem], list[tuple[str, str, float]], dict[str, float]]:
+        remaining_items, matched_log, already_booked, _ = (
+            self._partition_already_booked_orders(items, ledger_window_txns, ym)
+        )
+        return remaining_items, matched_log, already_booked
+
+    @staticmethod
+    def _compute_non_hh_overflow(
+        unmatched_txns: list[dict[Any, Any]],
+        ym: str,
+        gmail_totals: dict[str, float],
+        triage_by_cat: dict[str, float],
+    ) -> float:
+        """Compute unmatched retail non-Household Amazon spend in ``ym`` not already
+        absorbed by same-category Gmail totals (excluding standalone gift/grocery rows).
+        """
+        retail_raw: dict[str, float] = defaultdict(float)
+        standalone_raw: dict[str, float] = defaultdict(float)
+        for txn in unmatched_txns:
+            if txn["date"].strftime("%Y-%m") != ym:
+                continue
+            if _is_standalone_amazon_txn(txn.get("description")):
+                cat = str(txn.get("category") or "").strip()
+                standalone_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+                continue
+            cat = str(txn.get("category") or "").strip() or DEFAULT_CATEGORY
+            retail_raw[cat] += -float(txn.get("amount", 0.0) or 0.0)
+
+        overflow = 0.0
+        for cat, val in retail_raw.items():
+            if val <= 0:
+                continue
+            if cat == DEFAULT_CATEGORY:
+                overflow += val
+                continue
+            standalone_pos = max(0.0, standalone_raw.get(cat, 0.0))
+            avail_for_retail = max(
+                0.0,
+                gmail_totals.get(cat, 0.0)
+                - triage_by_cat.get(cat, 0.0)
+                - standalone_pos,
+            )
+            overflow += max(0.0, val - avail_for_retail)
+        return round(overflow, 2)
 
     @staticmethod
     def _triage_split_amazon_by_cat(
         cash_rows: list[list[Any]], ym: str
     ) -> dict[str, float]:
-        """Collect Amazon spend already split out of Household via Slice 3 /split."""
-        totals: dict[str, float] = defaultdict(float)
+        """Collect Amazon spend already split out of SOURCE_CATEGORY via Slice 3 /split."""
+        groups: dict[str, list[tuple[str, list[Any]]]] = defaultdict(list)
         for row in cash_rows:
             if len(row) < 6:
                 continue
-            rem = str(row[5])
-            if "auto:triage-split:" not in rem or rem.endswith(":offset"):
+            parsed = _parse_triage_split_marker(str(row[5]))
+            if parsed is None:
                 continue
-            if not str(row[0]).strip().startswith(ym):
+            prefix, suffix = parsed
+            groups[prefix].append((suffix, row))
+
+        totals: dict[str, float] = defaultdict(float)
+        month_prefix = f"{ym}-"
+        for entries in groups.values():
+            anchored_hh = False
+            for suffix, row in entries:
+                if suffix != "offset":
+                    continue
+                norm_dt = _normalize_date_str(str(row[0]).strip())
+                if (
+                    norm_dt.startswith(month_prefix)
+                    and str(row[4]).strip() == SOURCE_CATEGORY
+                ):
+                    anchored_hh = True
+                    break
+            if not anchored_hh:
                 continue
-            if "amazon" not in str(row[1]).lower():
-                continue
-            cat = str(row[4]).strip()
-            if not cat or cat == SOURCE_CATEGORY:
-                continue
-            raw_dr = str(row[2]).strip().replace(",", "").replace("₹", "")
-            if not raw_dr:
-                continue
-            try:
-                dr = float(raw_dr)
-            except ValueError:
-                continue
-            if dr > 0:
-                totals[cat] += dr
+            for suffix, row in entries:
+                if suffix == "offset":
+                    continue
+                norm_dt = _normalize_date_str(str(row[0]).strip())
+                if not norm_dt.startswith(month_prefix):
+                    continue
+                desc_low = str(row[1]).lower()
+                if "amazon" not in desc_low and "amzn" not in desc_low:
+                    continue
+                cat = str(row[4]).strip()
+                if not cat or cat == SOURCE_CATEGORY:
+                    continue
+                dr = parse_money(row[2])
+                if dr > 0:
+                    totals[cat] += dr
         return {k: round(v, 2) for k, v in totals.items()}
 
     def run(self, ym: str, *, dry_run: bool = False) -> ReclassReport:
@@ -234,16 +351,18 @@ class AmazonReclassifier:
         win_start = first_day - datetime.timedelta(days=ORDER_MATCH_DATE_DAYS)
         win_end = last_day + datetime.timedelta(days=ORDER_MATCH_DATE_DAYS)
         processor = TransactionProcessor(self.ds)
-        cc_window_txns = [
+        ledger_window_txns = [
             t
-            for t in processor.get_old_transactions("cc")
-            if win_start <= t["date"].date() <= win_end and _is_amazon_cc_row(t)
+            for sheet in ("cc", "bank")
+            for t in processor.get_old_transactions(sheet)
+            if win_start <= t["date"].date() <= win_end and _is_amazon_ledger_row(t)
         ]
 
-        remaining_items, matched_log, cc_already_booked = (
-            self._exclude_already_booked_orders(items, cc_window_txns, ym)
+        remaining_items, matched_log, cc_already_booked, unmatched_txns = (
+            self._partition_already_booked_orders(items, ledger_window_txns, ym)
         )
-        for cat, amt in self._triage_split_amazon_by_cat(existing_cash, ym).items():
+        triage_by_cat = self._triage_split_amazon_by_cat(existing_cash, ym)
+        for cat, amt in triage_by_cat.items():
             cc_already_booked[cat] = round(cc_already_booked.get(cat, 0.0) + amt, 2)
         report.matched_cc_orders = matched_log
         report.cc_already_booked = cc_already_booked
@@ -256,13 +375,31 @@ class AmazonReclassifier:
             item_counts[cat] += it.quantity
         report.gmail_totals = {k: round(v, 2) for k, v in sorted(gmail_totals.items())}
 
-        net_moves: dict[str, float] = {}
+        residuals: dict[str, float] = {}
         for cat, total in sorted(gmail_totals.items()):
             if cat == SOURCE_CATEGORY:
                 continue
             residual = round(total - cc_already_booked.get(cat, 0.0), 2)
             if residual >= 1.0:
-                net_moves[cat] = residual
+                residuals[cat] = residual
+
+        overflow_non_hh = self._compute_non_hh_overflow(
+            unmatched_txns, ym, gmail_totals, triage_by_cat
+        )
+        raw_total = round(sum(residuals.values()), 2)
+        max_movable = max(0.0, round(raw_total - overflow_non_hh, 2))
+        if max_movable < 1.0:
+            net_moves: dict[str, float] = {}
+        elif max_movable < raw_total:
+            scale = max_movable / raw_total
+            scaled = {cat: round(val * scale, 2) for cat, val in residuals.items()}
+            diff = round(max_movable - sum(scaled.values()), 2)
+            if diff:
+                largest = max(scaled, key=lambda c: scaled[c])
+                scaled[largest] = round(scaled[largest] + diff, 2)
+            net_moves = {cat: val for cat, val in scaled.items() if val >= 1.0}
+        else:
+            net_moves = residuals
         report.net_moves = net_moves
 
         if not net_moves:

@@ -123,6 +123,22 @@ _REFUND_STOPWORDS = frozenset(
         "www",
         "http",
         "https",
+        "cr",
+        "dr",
+        "in",
+        "to",
+        "by",
+        "of",
+        "at",
+        "on",
+        "dt",
+        "ac",
+        "no",
+        "id",
+        "rs",
+        "mr",
+        "ms",
+        "vt",
     }
 )
 _GENERIC_MERCHANT_WORDS = frozenset(
@@ -213,11 +229,12 @@ def _refund_merchant_signature(desc: Any) -> tuple[str, set[str]]:
         s = m_neft.group(1)
     s = _VPA_HANDLE_RE.sub(" ", s)
     s = _IFSC_CODE_RE.sub(" ", s)
-    compact = re.sub(r"[^a-z]", "", s)
     spaced = _GLUED_NOISE_RE.sub(" ", s)
-    tokens = {
-        tok for tok in re.findall(r"[a-z]{3,}", spaced) if tok not in _REFUND_STOPWORDS
-    }
+    ordered_tokens = [
+        tok for tok in re.findall(r"[a-z]{2,}", spaced) if tok not in _REFUND_STOPWORDS
+    ]
+    compact = "".join(ordered_tokens)
+    tokens = {tok for tok in ordered_tokens if len(tok) >= 3}
     return compact, tokens
 
 
@@ -225,7 +242,12 @@ def _merchants_match(sig_a: tuple[str, set[str]], sig_b: tuple[str, set[str]]) -
     """True when two normalized merchant signatures refer to the same merchant."""
     compact_a, tokens_a = sig_a
     compact_b, tokens_b = sig_b
-    if compact_a and compact_b:
+    if (
+        compact_a
+        and compact_b
+        and compact_a not in _GENERIC_MERCHANT_WORDS
+        and compact_b not in _GENERIC_MERCHANT_WORDS
+    ):
         if compact_a == compact_b and len(compact_a) >= 4:
             return True
         if min(len(compact_a), len(compact_b)) >= 6 and (
@@ -349,8 +371,20 @@ class Categorizer:
             and str(t.get("category") or "").strip().lower()
             not in self.retired_categories
         ]
+
+        def _is_auto_refund_credit(txn: dict[Hashable, Any]) -> bool:
+            try:
+                is_credit = float(txn.get("amount", 0.0) or 0.0) > 0
+            except (TypeError, ValueError):
+                return False
+            return (
+                is_credit
+                and REFUND_MATCH_PREFIX in _clean_remark_str(txn.get("remarks")).lower()
+            )
+
+        index_txns = [t for t in filtered_txns if not _is_auto_refund_credit(t)]
         self.index = CategoryIndex().build(
-            filtered_txns, retired_categories=self.retired_categories
+            index_txns, retired_categories=self.retired_categories
         )
         self._debit_history = []
         for txn in filtered_txns:
@@ -788,7 +822,11 @@ class Categorizer:
                 if lk_cat and str(lk_cat).strip().lower() in self.retired_categories:
                     lk_cat, lk_src = None, None
 
-            if lk_src == "exact" and lk_cat and _is_protected_credit_category(lk_cat):
+            if (
+                lk_src == "exact"
+                and lk_cat
+                and str(lk_cat).strip().lower() != "reversal"
+            ):
                 txn["category"] = lk_cat
                 sources["exact"] = sources.get("exact", 0) + 1
                 txn_sources[i] = "exact"

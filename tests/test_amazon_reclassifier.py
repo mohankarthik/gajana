@@ -768,3 +768,155 @@ def test_e2e_amazon_reclassifier_dual_mode(tmp_path, monkeypatch):
         if srv is not None:
             srv.close()
         monkeypatch.undo()
+
+
+def test_triage_split_amazon_locale_dates_amzn_and_non_hh_anchor():
+    """Handles locale-formatted Sheets dates, ₹ amounts, AMZN descriptions, and
+    only nets splits whose :offset row actually credited Expense:Household."""
+    cash_rows = [
+        # Household-anchored split with DD/MM/YYYY date, ₹ amount, and AMZN desc -> NET
+        [
+            "20/11/2026",
+            "Split #10: AMZN MKTP IN → Expense:Baby",
+            "₹1,200.00",
+            "",
+            "Expense:Baby",
+            "auto:triage-split:10:a1b2c3d4:Expense:Baby",
+        ],
+        [
+            "20-Nov-2026",
+            "Split #10 offset (from Expense:Household)",
+            "",
+            "₹1,200.00",
+            "Expense:Household",
+            "auto:triage-split:10:a1b2c3d4:offset",
+        ],
+        # Non-Household-anchored split (Expense:Medical -> Expense:Baby) -> IGNORE
+        [
+            "21/11/2026",
+            "Split #11: AMAZON BIG ORDER → Expense:Baby",
+            "800.00",
+            "",
+            "Expense:Baby",
+            "auto:triage-split:11:b2c3d4e5:Expense:Baby",
+        ],
+        [
+            "21/11/2026",
+            "Split #11 offset (from Expense:Medical)",
+            "",
+            "800.00",
+            "Expense:Medical",
+            "auto:triage-split:11:b2c3d4e5:offset",
+        ],
+        # Legacy marker without fingerprint hash, Household-anchored -> NET
+        [
+            "22-Nov-2026",
+            "Split #12: AMAZON RETAIL → Expense:Clothing",
+            "450.50",
+            "",
+            "Expense:Clothing",
+            "auto:triage-split:12:Expense:Clothing",
+        ],
+        [
+            "22-Nov-2026",
+            "Split #12 offset (from Expense:Household)",
+            "",
+            "450.50",
+            "Expense:Household",
+            "auto:triage-split:12:offset",
+        ],
+    ]
+    assert AmazonReclassifier._triage_split_amazon_by_cat(cash_rows, "2026-11") == {
+        "Expense:Baby": 1200.0,
+        "Expense:Clothing": 450.5,
+    }
+
+
+def test_reclassifier_cross_category_overflow_bank_upi_and_standalone_gift_card(
+    tmp_path,
+):
+    """Unmatched multi-shipment Life Event charges + bank UPI Amazon debits reduce
+    total moved out of Household proportionally, while standalone AMAZON GIFT CARD
+    is excluded from overflow."""
+    ds = CSVDataSource(str(tmp_path))
+    ds.write_transactions_to_log(
+        "cc",
+        [
+            # Two partial shipments for a ₹3500 Life Event order (Step 1 misses total)
+            [
+                "2026-11-16",
+                "AMAZON RETAIL INDIA",
+                "2000.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            [
+                "2026-11-17",
+                "AMAZON RETAIL INDIA",
+                "1500.00",
+                "",
+                "Life Event",
+                "",
+                "cc-hdfc-infiniametal",
+            ],
+            # Standalone gift card must NOT trigger cross-category overflow
+            [
+                "2026-11-19",
+                "AMAZON GIFT CARD",
+                "1000.00",
+                "",
+                "Expense:Gifts",
+                "",
+                "cc-icici-amazonpay",
+            ],
+        ],
+    )
+    ds.write_transactions_to_log(
+        "bank",
+        [
+            # Bank UPI debit paid directly to Amazon and categorized as Expense:Baby
+            [
+                "2026-11-18",
+                "UPI-AMAZON PAY-amazon@apl",
+                "400.00",
+                "",
+                "Expense:Baby",
+                "",
+                "bank-hdfc-karti",
+            ],
+        ],
+    )
+    msgs = [
+        {
+            "id": "m-cloth",
+            "internalDate": "1794681000000",  # 2026-11-15 IST
+            "payload": {
+                "headers": [
+                    {"name": "From", "value": '"Amazon.in" <auto-confirm@amazon.in>'},
+                    {"name": "Subject", "value": "Ordered: Clothes & Baby"},
+                ],
+                "plain_text": (
+                    "Order #\n405-2222222-3333333\n"
+                    "* Pistaa's Women Cotton Kurta Set\n  Quantity: 1\n  5000 INR\n"
+                    "* Aveeno Baby Cream\n  Quantity: 1\n  1400 INR\n"
+                ),
+            },
+        },
+    ]
+    fixture = tmp_path / "msgs.json"
+    fixture.write_text(json.dumps(msgs), encoding="utf-8")
+    clf = AmazonItemClassifier(cache_path=str(tmp_path / "c.json"), enable_llm=False)
+    report = AmazonReclassifier(ds, classifier=clf, fixture_path=str(fixture)).run(
+        "2026-11", dry_run=False
+    )
+    # Bank UPI Expense:Baby (400) nets Baby from 1400 -> 1000; Clothing residual is 5000.
+    # Raw residual sum = 6000; unmatched Life Event overflow = 3500 (Gift Card excluded).
+    # max_movable = 6000 - 3500 = 2500, scaled 5:1 -> Clothing 2083.33, Baby 416.67.
+    assert report.net_moves == {"Expense:Clothing": 2083.33, "Expense:Baby": 416.67}
+    cash_rows = ds.get_cash_log_data()
+    sum_dr = sum(float(r[2]) for r in cash_rows if r[2])
+    sum_cr = sum(float(r[3]) for r in cash_rows if r[3])
+    assert round(sum_dr, 2) == 2500.0
+    assert abs(sum_dr - sum_cr) < 1e-6

@@ -101,13 +101,20 @@ def txn_fingerprint(
 
 
 def find_verified_sheet_row(
-    data_source: Any, item: Mapping[str, Any]
+    data_source: Any,
+    item: Mapping[str, Any],
+    *,
+    rows_override: Optional[Sequence[Sequence[Any]]] = None,
 ) -> Optional[tuple[int, list[Any]]]:
     """Locate and live-verify a triage item's 0-based data row index in its ledger sheet."""
     sheet = str(item.get("sheet") or "").strip().lower()
     if sheet not in ("bank", "cc"):
         return None
-    raw = data_source.get_transaction_log_data(sheet)
+    raw = (
+        rows_override
+        if rows_override is not None
+        else data_source.get_transaction_log_data(sheet)
+    )
     rows = raw[1:] if len(raw) > 1 else []
     date_col = EXPECTED_SHEET_COLUMNS.index("Date")
     desc_col = EXPECTED_SHEET_COLUMNS.index("Description")

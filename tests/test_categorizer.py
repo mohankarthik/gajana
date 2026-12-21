@@ -1126,13 +1126,14 @@ def test_refund_matcher_critic_regressions(mock_matchers_file):
     cat = Categorizer(matchers_file=mock_matchers_file)
     cat.build_index(
         [
-            # Earlier PHARMEASY credit booked to Expense:Baby (non-protected!)
+            # Earlier PHARMEASY auto-matched credit (must NOT pollute Layer-1 exact history)
             {
                 "date": datetime(2026, 4, 1),
                 "description": "PHARMEASY VIA SMARTBUYMUMBAI (Ref# VT111)",
                 "amount": 1000.0,
                 "category": "Expense:Baby",
                 "account": "cc-hdfc-infiniametal",
+                "remarks": "auto-refund-match:2026-03-25",
             },
             # Recent PHARMEASY Medical debit
             {
@@ -1203,7 +1204,180 @@ def test_refund_matcher_critic_regressions(mock_matchers_file):
     assert txns[2]["category"] == DEFAULT_CATEGORY
     assert "REVIEW:" in txns[2]["remarks"]
     assert txns[3]["category"] == "Vacation:Travel"
-    assert (
-        txns[3]["remarks"]
-        == f"{REFUND_MATCH_PREFIX}2026-07-12; {HIGH_VALUE_CREDIT_REMARK}"
+    assert txns[3]["remarks"] == (
+        f"{REFUND_MATCH_PREFIX}2026-07-12; {HIGH_VALUE_CREDIT_REMARK}"
     )
+
+
+def test_manual_exact_credit_history_beats_refund_and_non_override_rules(
+    mock_matchers_file,
+):
+    """Hand-corrected non-Reversal exact credit history (without auto-refund-match
+    remark) must beat both refund matching (including Step 3) and non-override rules."""
+    from datetime import datetime
+
+    matchers = [
+        {"category": "Expense:Medical", "debit": False, "description": ["pharmacy"]},
+        {
+            "category": "Reversal",
+            "debit": False,
+            "use_regex": True,
+            "description": [r"\brefund"],
+        },
+    ]
+    write_matchers(mock_matchers_file, matchers)
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            # Manual non-Reversal credit history (no auto-refund-match: remark)
+            {
+                "date": datetime(2026, 5, 1),
+                "description": "APOLLO PHARMACY REIMBURSEMENT",
+                "amount": 3200.0,
+                "category": "Expense:Baby",
+                "account": "cc-hdfc-infiniametal",
+            },
+            # Recent same-amount debit that would otherwise win via Step 1 or Step 3
+            {
+                "date": datetime(2026, 7, 10),
+                "description": "APOLLO PHARMACY REIMBURSEMENT",
+                "amount": -3200.0,
+                "category": "Expense:Medical",
+                "account": "cc-hdfc-infiniametal",
+            },
+            {
+                "date": datetime(2026, 7, 12),
+                "description": "UNRELATED DEBIT",
+                "amount": -1500.0,
+                "category": "Vacation:Travel",
+                "account": "cc-hdfc-infiniametal",
+            },
+            {
+                "date": datetime(2026, 4, 2),
+                "description": "ACME LOYALTY CREDIT",
+                "amount": 1500.0,
+                "category": "Expense:Gifts",
+                "account": "cc-hdfc-infiniametal",
+            },
+        ]
+    )
+    txns = [
+        {
+            "date": datetime(2026, 7, 15),
+            "description": "APOLLO PHARMACY REIMBURSEMENT",
+            "amount": 3200.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 7, 16),
+            "description": "ACME LOYALTY CREDIT",
+            "amount": 1500.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+    ]
+    cat.categorize(txns)
+    assert txns[0]["category"] == "Expense:Baby"
+    assert not txns[0].get("remarks")
+    assert txns[1]["category"] == "Expense:Gifts"
+    assert not txns[1].get("remarks")
+
+
+def test_refund_matcher_rejects_stopword_and_noise_only_credits(mock_matchers_file):
+    """Noise/stopword-only credit descriptions must never false-match debits via
+    compact substring overlap and must trigger HIGH_VALUE_CREDIT_REMARK when >= 5k."""
+    from datetime import datetime
+
+    from src.categorizer import HIGH_VALUE_CREDIT_REMARK, REVIEW_REMARK
+
+    write_matchers(
+        mock_matchers_file,
+        [
+            {
+                "category": "Reversal",
+                "debit": False,
+                "use_regex": True,
+                "description": [r"\brefund"],
+            }
+        ],
+    )
+    cat = Categorizer(matchers_file=mock_matchers_file)
+    cat.build_index(
+        [
+            {
+                "date": datetime(2026, 7, 1),
+                "description": "PHARMEASY VIA SMARTBUYMUMBAI",
+                "amount": -12000.0,
+                "category": "Expense:Medical",
+                "account": "cc-hdfc-infiniametal",
+            },
+            {
+                "date": datetime(2026, 7, 2),
+                "description": "FLIGHT REFUNDABLE FARE",
+                "amount": -18000.0,
+                "category": "Vacation:Travel",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 7, 3),
+                "description": "AMAZON INDIA PVT LTD",
+                "amount": -15000.0,
+                "category": "Expense:Household",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 7, 4),
+                "description": "HDFC BANK LOCKER",
+                "amount": -10000.0,
+                "category": "Expense:Charges",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 7, 5),
+                "description": "SB CT HOTEL",
+                "amount": -20000.0,
+                "category": "Vacation:Lodging",
+                "account": "cc-hdfc-infiniametal",
+            },
+        ]
+    )
+    txns = [
+        {
+            "date": datetime(2026, 7, 10),
+            "description": "SMARTBUY MUMBAI",
+            "amount": 6000.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        {
+            "date": datetime(2026, 7, 11),
+            "description": "NEFT CR-HDFC0000123-REFUND",
+            "amount": 8000.0,
+            "account": "bank-hdfc-karti",
+        },
+        {
+            "date": datetime(2026, 7, 12),
+            "description": "HDFC BANK",
+            "amount": 9000.0,
+            "account": "bank-hdfc-karti",
+        },
+        {
+            "date": datetime(2026, 7, 13),
+            "description": "INDIA PVT LTD",
+            "amount": 7000.0,
+            "account": "bank-hdfc-karti",
+        },
+        {
+            "date": datetime(2026, 7, 14),
+            "description": "HOTEL",
+            "amount": 6500.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+    ]
+    cat.categorize(txns)
+    for t in txns:
+        assert t["category"] in (DEFAULT_CATEGORY, "Reversal")
+        if t["category"] == "Reversal":
+            assert HIGH_VALUE_CREDIT_REMARK in str(t.get("remarks") or "")
+        else:
+            assert REVIEW_REMARK in str(t.get("remarks") or "")
+    assert txns[1]["category"] == "Reversal"
+    assert HIGH_VALUE_CREDIT_REMARK in str(txns[1].get("remarks") or "")
