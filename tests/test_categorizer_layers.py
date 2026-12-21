@@ -364,3 +364,122 @@ def test_retired_categories_blocked_across_all_layers(tmp_path, mocker):
     t_pre = {"description": "PREBUILT RETIRED", "amount": 300, "account": "b"}
     c_prebuilt.categorize([t_pre])
     assert t_pre["category"] == "Uncategorized"
+
+
+def test_credit_layered_precedence_and_smartbuy_non_collision(tmp_path):
+    """Unrelated SmartBuy merchants never collide in refund matching, and
+    non-Reversal exact history / fuzzy / LLM credit paths keep working."""
+    from datetime import datetime
+
+    from src.categorizer import (
+        HIGH_VALUE_CREDIT_REMARK,
+        _merchants_match,
+        _refund_merchant_signature,
+        _to_date,
+    )
+
+    assert _to_date(None) is None
+    assert _to_date("not-a-date") is None
+    assert not _merchants_match(
+        _refund_merchant_signature("PHARMEASY VIA SMARTBUYMUMBAI"),
+        _refund_merchant_signature("GYFTR VIA SMARTBUYMUMBAI"),
+    )
+
+    matchers = tmp_path / "m.json"
+    matchers.write_text(
+        json.dumps(
+            [
+                {
+                    "category": "Expense:Medical",
+                    "debit": False,
+                    "override_history": True,
+                    "description": ["the new india assurance"],
+                },
+                {
+                    "category": "Reversal",
+                    "debit": False,
+                    "use_regex": True,
+                    "description": [r"\brefund"],
+                },
+            ]
+        )
+    )
+    stub = _StubLLM("Income:Other")
+    c = Categorizer(matchers_file=str(matchers), llm=stub)
+    c.build_index(
+        [
+            {
+                "date": datetime(2026, 6, 1),
+                "description": "GYFTR VIA SMARTBUYMUMBAI",
+                "amount": -10000.0,
+                "category": "Expense:Household",
+                "account": "cc-hdfc-infiniametal",
+            },
+            {
+                "date": datetime(2026, 6, 2),
+                "description": "ACME ROYALTY DIVIDEND",
+                "amount": 3000.0,
+                "category": "Income:Royalty",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 6, 3),
+                "description": "NOVEL CREDIT PAYOUT ALPHA",
+                "amount": 2000.0,
+                "category": "Expense:Gifts",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 6, 4),
+                "description": "NOVEL CREDIT PAYOUT ALPHA",
+                "amount": 2000.0,
+                "category": "Expense:Gifts",
+                "account": "bank-hdfc-karti",
+            },
+            {
+                "date": datetime(2026, 6, 5),
+                "description": "NOVEL CREDIT PAYOUT ALPHA",
+                "amount": 2000.0,
+                "category": "Expense:Gifts",
+                "account": "bank-hdfc-karti",
+            },
+        ]
+    )
+    txns = [
+        # Exact non-Reversal credit hit wins
+        {
+            "date": datetime(2026, 6, 10),
+            "description": "ACME ROYALTY DIVIDEND",
+            "amount": 3000.0,
+            "account": "bank-hdfc-karti",
+        },
+        # Unrelated SmartBuy merchant credit must NOT collide with GyFTR debit
+        {
+            "date": datetime(2026, 6, 12),
+            "description": "PHARMEASY VIA SMARTBUYMUMBAI",
+            "amount": 6000.0,
+            "account": "cc-hdfc-infiniametal",
+        },
+        # Fuzzy credit hit
+        {
+            "date": datetime(2026, 6, 15),
+            "description": "NOVEL CREDIT PAYOUT ALPHA BONUS",
+            "amount": 2000.0,
+            "account": "bank-hdfc-karti",
+        },
+        # Medical claim override rule wins & is not flagged
+        {
+            "date": datetime(2026, 6, 16),
+            "description": "NEFT CR-THE NEW INDIA ASSURANCE COMPANY LIMITED",
+            "amount": 7580.0,
+            "account": "bank-hdfc-karti",
+        },
+    ]
+    c.categorize(txns)
+    assert txns[0]["category"] == "Income:Royalty"
+    assert txns[1]["category"] == "Income:Other"
+    assert HIGH_VALUE_CREDIT_REMARK not in str(txns[1].get("remarks", ""))
+    assert txns[2]["category"] == "Expense:Gifts"
+    assert txns[2]["remarks"] == LOWCONF_REMARK
+    assert txns[3]["category"] == "Expense:Medical"
+    assert not txns[3].get("remarks")

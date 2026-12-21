@@ -12,5 +12,29 @@
     "primary_cardholders": [],
     "users": []
   },
-  "retired_categories": []
+  "retired_categories": [],
+  "categorizer_guards": {
+    "refund_lookback_days": 60,
+    "refund_exact_amount_days": 30,
+    "refund_amount_tolerance": 50.0,
+    "high_value_credit_threshold": 5000.0,
+    "high_value_debit_threshold": 15000.0,
+    "high_value_debit_categories": [
+      "Expense:Dining",
+      "Expense:Gifts",
+      "Expense:Household",
+      "Expense:Personal Care",
+      "Expense:Local Travel"
+    ],
+    "dining_lodging_keywords": [
+      "hotel",
+      "resort",
+      "convention",
+      "banquet",
+      "caterer"
+    ],
+    "ambiguous_merchant_thresholds": {
+      "pharmeasy": 2000.0
+    }
+  }
 }

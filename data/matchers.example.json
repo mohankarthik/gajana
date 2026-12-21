@@ -94,5 +94,40 @@
     "description": [
       "salary"
     ]
+  },
+  {
+    "category": "Expense:Medical",
+    "debit": false,
+    "override_history": true,
+    "description": [
+      "health assurance",
+      "health insurance claim",
+      "medical claim"
+    ]
+  },
+  {
+    "category": "Expense:Medical",
+    "debit": false,
+    "description": [
+      "pharmacy"
+    ]
+  },
+  {
+    "category": "Bills:Groceries",
+    "debit": true,
+    "use_regex": true,
+    "override_history": true,
+    "description": [
+      "gyftr[\\s.]*com"
+    ]
+  },
+  {
+    "category": "Expense:Household",
+    "debit": true,
+    "use_regex": true,
+    "override_history": true,
+    "description": [
+      "gyftr\\s+(?:via\\s+)?smartbuy"
+    ]
   }
 ]
